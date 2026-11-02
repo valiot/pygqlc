@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## [3.10.3] - 2026-12-30
+
+- [Fixed] `_sub_routing_loop` no longer parses a zero-length WSS frame. `orjson.loads` on an empty payload raises `JSONDecodeError`, which is not a transient socket error, so the generic handler logged ERROR and set `wss_conn_halted`. `websocket-client` returns `""` for a CLOSE frame (socket already disconnected) and `""`/`b""` for an empty data frame on a live socket. A disconnected socket still reconnects, at WARNING. A live empty frame is skipped at DEBUG, and the socket timeout is restored so a stream of them does not leave the shared socket on the 0.5s poll. Keepalive noise no longer tears the subscription down. A non-empty payload that is not JSON still halts at ERROR. (FEMSA-79)
+
 ## [3.10.2] - 2026-12-29
 
 - [Changed] CI: Copilot reviews pull requests in full again: they run on GitHub's runners.
