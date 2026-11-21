@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## [3.10.3] - 2026-12-30
+
+- [Fixed] A zero-length WSS frame no longer logs ERROR and resubscribes every subscription. `websocket-client.recv()` returns `""` for a CLOSE frame (socket already disconnected) and `""`/`b""` for an empty data frame on a live socket. `orjson.loads` on that raises `JSONDecodeError`, which missed `_is_transient_ws_error`, so the router logged ERROR and set `wss_conn_halted`. A disconnected socket still reconnects, at WARNING. A live empty frame is skipped at DEBUG, and the socket timeout is restored so a stream of them does not leave the shared socket on the 0.5s poll. A non-empty payload that is not JSON still halts at ERROR. (LAMGTO-59)
+
 ## [3.10.2] - 2026-12-29
 
 - [Changed] CI: Copilot reviews pull requests in full again: they run on GitHub's runners.
