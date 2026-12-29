@@ -147,6 +147,23 @@ def _stop_loop_on(gql):
     return _stop
 
 
+def _stop_ping_after(gql, done):
+    """Return a time.sleep stand-in that stops _ping_pong once `done` is true.
+
+    A raw sleep counter races with any other time.sleep in the process — a
+    leftover subscription thread from an integration test, for one. Those
+    calls used to set closing before the ping handler ran, so wss_conn_halted
+    stayed false and the test failed even though the send had not been classified.
+    """
+
+    def sleepy(*_args):
+        if done():
+            gql.closing = True
+        return None
+
+    return sleepy
+
+
 def _run_ping_pong(gql, timeout=1.0):
     """Run _ping_pong in a daemon thread; fail (not hang) if it doesn't exit."""
     thread = threading.Thread(target=gql._ping_pong, daemon=True)
@@ -423,15 +440,13 @@ def test_ping_pong_connection_reset_logged_as_warning(routing_client):
 
     gql._conn.send.side_effect = send_effect
 
-    sleep_calls = [0]
-
-    def sleepy(*args):
-        sleep_calls[0] += 1
-        if sleep_calls[0] > 2:
-            gql.closing = True
-        return None
-
-    with patch("time.sleep", side_effect=sleepy), _capture_logs() as records:
+    with (
+        patch(
+            "time.sleep",
+            side_effect=_stop_ping_after(gql, lambda: send_called[0] >= 1),
+        ),
+        _capture_logs() as records,
+    ):
         _run_ping_pong(gql)
 
     assert gql.wss_conn_halted is True
@@ -454,20 +469,18 @@ def test_ping_pong_bad_file_descriptor_logged_as_warning(routing_client):
     gql = routing_client
     gql.pingIntervalTime = -1  # ping every iteration, independent of the clock
 
+    sent = [0]
+
     def send_effect(data):
+        sent[0] += 1
         raise OSError(errno.EBADF, "Bad file descriptor")
 
     gql._conn.send.side_effect = send_effect
 
-    sleep_calls = [0]
-
-    def sleepy(*args):
-        sleep_calls[0] += 1
-        if sleep_calls[0] > 2:
-            gql.closing = True
-        return None
-
-    with patch("time.sleep", side_effect=sleepy), _capture_logs() as records:
+    with (
+        patch("time.sleep", side_effect=_stop_ping_after(gql, lambda: sent[0] >= 1)),
+        _capture_logs() as records,
+    ):
         _run_ping_pong(gql)
 
     assert gql.wss_conn_halted is True
@@ -487,20 +500,18 @@ def test_ping_pong_unexpected_error_logged_as_error(routing_client):
     gql = routing_client
     gql.pingIntervalTime = -1  # ping every iteration, independent of the clock
 
+    sent = [0]
+
     def send_effect(data):
+        sent[0] += 1
         raise ValueError("unexpected ping send failure")
 
     gql._conn.send.side_effect = send_effect
 
-    sleep_calls = [0]
-
-    def sleepy(*args):
-        sleep_calls[0] += 1
-        if sleep_calls[0] > 2:
-            gql.closing = True
-        return None
-
-    with patch("time.sleep", side_effect=sleepy), _capture_logs() as records:
+    with (
+        patch("time.sleep", side_effect=_stop_ping_after(gql, lambda: sent[0] >= 1)),
+        _capture_logs() as records,
+    ):
         _run_ping_pong(gql)
 
     assert gql.wss_conn_halted is True
@@ -524,15 +535,13 @@ def test_ping_pong_send_failure_on_replaced_socket_does_not_halt(routing_client)
 
     old_conn.send.side_effect = send_effect
 
-    sleep_calls = [0]
-
-    def sleepy(*args):
-        sleep_calls[0] += 1
-        if sleep_calls[0] > 2:
-            gql.closing = True
-        return None
-
-    with patch("time.sleep", side_effect=sleepy), _capture_logs() as records:
+    with (
+        patch(
+            "time.sleep",
+            side_effect=_stop_ping_after(gql, lambda: new_conn.send.call_count >= 1),
+        ),
+        _capture_logs() as records,
+    ):
         _run_ping_pong(gql)
 
     assert gql.wss_conn_halted is False
