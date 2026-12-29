@@ -6,6 +6,7 @@
 section into the GitHub release. -->
 
 - [Changed] CI: Copilot reviews pull requests in full again: they run on GitHub's runners.
+- [Dependencies] Refreshed dependencies within allowed ranges (`httpx` 0.28.1 → 0.29.0, plus development tools and transitive); `uv.lock` updated.
 
 ## [3.10.1] - 2026-11-02
 
