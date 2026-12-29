@@ -620,11 +620,15 @@ class GraphQLClient(metaclass=Singleton):
                 # frame must not — that reconnect drops in-flight subscriptions.
                 if not raw:
                     if getattr(self._conn, "connected", True) is False:
-                        log(
-                            LogLevel.WARNING,
-                            "WSS connection reset or closed by peer",
-                        )
-                        self.wss_conn_halted = True
+                        # close() sets closing before it closes the socket, and
+                        # that close also returns "". Skip it, same as the other
+                        # halt paths, so a clean shutdown is not a peer reset.
+                        if not self.closing:
+                            log(
+                                LogLevel.WARNING,
+                                "WSS connection reset or closed by peer",
+                            )
+                            self.wss_conn_halted = True
                     else:
                         log(LogLevel.DEBUG, "ignoring zero-length WSS frame")
                         time.sleep(self.poll_interval)

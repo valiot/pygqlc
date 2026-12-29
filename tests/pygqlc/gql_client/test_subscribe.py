@@ -335,6 +335,30 @@ def test_sub_routing_loop_empty_frame_does_not_halt(routing_client):
     assert not any("invalid WSS message" in msg for _, msg in records)
 
 
+def test_sub_routing_loop_own_close_does_not_warn(routing_client):
+    """close() sets closing, then the socket can return "" with connected=False.
+    That is our own shutdown, not a peer reset. The other halt paths skip this
+    window; the close-frame branch must too, or a clean close logs WARNING."""
+    gql = routing_client
+
+    def _recv_during_close():
+        gql.closing = True
+        gql._conn.connected = False
+        return ""
+
+    gql._conn.recv.side_effect = _recv_during_close
+
+    with patch.object(gql, "_new_conn") as new_conn, _capture_logs() as records:
+        _run_routing_loop(gql)
+
+    assert gql.wss_conn_halted is False
+    new_conn.assert_not_called()
+    assert not any(
+        level == LogLevel.WARNING and "reset or closed by peer" in msg
+        for level, msg in records
+    )
+
+
 def test_sub_routing_loop_close_frame_halts_as_warning(routing_client):
     """websocket-client returns "" for a CLOSE frame after setting connected=False.
     That empty recv is a real close, not keepalive: log WARNING and reconnect,
