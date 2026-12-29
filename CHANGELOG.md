@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## [Unreleased]
+
+- [Changed] CI: Copilot reviews pull requests in full again: they run on GitHub's runners.
+
 ## [3.10.1] - 2026-11-02
 
 - [Fixed] A peer-initiated WSS close that surfaces as a bare `OSError` (`EBADF` / Errno 9, `ENOTCONN`, or a bare `ECONNRESET`) is now a transient reconnect: `_sub_routing_loop` and `_ping_pong` log it at WARNING and set `wss_conn_halted`, instead of ERROR with a traceback. `websocket-client` replies to that close with a close frame on the already-dead socket, and Python does not promote `EBADF`/`ENOTCONN` to a `Connection*` subclass, so they missed `TRANSIENT_WS_ERRORS`. Other `OSError`s still log at ERROR. Reconnect behavior is unchanged. (FEMSA-80)
