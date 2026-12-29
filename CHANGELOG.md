@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+<!-- When you release, rename this heading to the new version: the publish workflow copies that
+section into the GitHub release. -->
+
 - [Changed] CI: Copilot reviews pull requests in full again: they run on GitHub's runners.
 
 ## [3.10.1] - 2026-11-02
