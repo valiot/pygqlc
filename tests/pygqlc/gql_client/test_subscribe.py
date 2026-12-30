@@ -1,6 +1,9 @@
 from . import subscriptions as subs
 from . import mutations as muts
 import errno
+import itertools
+import json
+import queue
 import types
 import time
 
@@ -10,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import websocket
+from websockets.sync.server import serve
 
 from pygqlc import GraphQLClient
 from pygqlc.helper_modules.Singleton import Singleton
@@ -147,19 +151,26 @@ def _stop_loop_on(gql):
     return _stop
 
 
+def _text(payload):
+    """What websocket-client's recv_data() returns for a text message."""
+    return websocket.ABNF.OPCODE_TEXT, payload
+
+
 def _stop_ping_after(gql, done):
     """Return a time.sleep stand-in that stops _ping_pong once `done` is true.
 
-    A raw sleep counter races with any other time.sleep in the process — a
-    leftover subscription thread from an integration test, for one. Those
-    calls used to set closing before the ping handler ran, so wss_conn_halted
-    stayed false and the test failed even though the send had not been classified.
+    The patch reaches every thread in the process, and subscriptions left over from
+    the integration tests sleep too. Only the ping thread may stop the loop: another
+    one could set `closing` while the ping handler is still classifying the error,
+    which would then be ignored as part of our own shutdown.
     """
+    real_sleep = time.sleep
 
-    def sleepy(*_args):
-        if done():
+    def sleepy(seconds):
+        if threading.current_thread() is not gql.sub_pingpong_thread:
+            real_sleep(seconds)
+        elif done():
             gql.closing = True
-        return None
 
     return sleepy
 
@@ -167,6 +178,7 @@ def _stop_ping_after(gql, done):
 def _run_ping_pong(gql, timeout=1.0):
     """Run _ping_pong in a daemon thread; fail (not hang) if it doesn't exit."""
     thread = threading.Thread(target=gql._ping_pong, daemon=True)
+    gql.sub_pingpong_thread = thread
     thread.start()
     thread.join(timeout)
     alive = thread.is_alive()
@@ -199,7 +211,7 @@ def test_sub_routing_loop_non_dict_message_triggers_reconnect(routing_client):
     """OPS-3485: a non-dict payload (orjson.loads(b'null') -> None) must not crash the
     router on `.get`; it should log a WARNING and halt to trigger reconnection."""
     gql = routing_client
-    gql._conn.recv.return_value = b"null"
+    gql._conn.recv_data.return_value = _text(b"null")
 
     with (
         patch.object(gql, "_new_conn", side_effect=_stop_loop_on(gql)) as new_conn,
@@ -220,7 +232,9 @@ def test_sub_routing_loop_connection_reset_logged_as_warning(routing_client):
     """OPS-3485: ConnectionResetError from recv is transient — log at WARNING (not
     ERROR+traceback) and halt for reconnection."""
     gql = routing_client
-    gql._conn.recv.side_effect = ConnectionResetError(104, "Connection reset by peer")
+    gql._conn.recv_data.side_effect = ConnectionResetError(
+        104, "Connection reset by peer"
+    )
 
     with (
         patch.object(gql, "_new_conn", side_effect=_stop_loop_on(gql)) as new_conn,
@@ -250,7 +264,7 @@ def test_sub_routing_loop_dead_socket_oserror_logged_as_warning(
     they must be classified as a transient teardown — WARNING and reconnect,
     not ERROR with a traceback. ECONNRESET is already ConnectionResetError."""
     gql = routing_client
-    gql._conn.recv.side_effect = OSError(errno_code, "Bad file descriptor")
+    gql._conn.recv_data.side_effect = OSError(errno_code, "Bad file descriptor")
 
     with (
         patch.object(gql, "_new_conn", side_effect=_stop_loop_on(gql)) as new_conn,
@@ -274,7 +288,7 @@ def test_sub_routing_loop_unrelated_oserror_logged_as_error(routing_client):
     """A bare OSError that is not a dead-socket errno must still surface at
     ERROR. Blanket-catching OSError would hide real bugs (EACCES, etc.)."""
     gql = routing_client
-    gql._conn.recv.side_effect = OSError(errno.EACCES, "Permission denied")
+    gql._conn.recv_data.side_effect = OSError(errno.EACCES, "Permission denied")
 
     with (
         patch.object(gql, "_new_conn", side_effect=_stop_loop_on(gql)) as new_conn,
@@ -298,7 +312,7 @@ def test_sub_routing_loop_unexpected_error_logged_as_error(routing_client):
     """A non-transient error (not in TRANSIENT_WS_ERRORS) must still surface at ERROR
     level and halt for reconnection."""
     gql = routing_client
-    gql._conn.recv.side_effect = ValueError("unexpected wire failure")
+    gql._conn.recv_data.side_effect = ValueError("unexpected wire failure")
 
     with (
         patch.object(gql, "_new_conn", side_effect=_stop_loop_on(gql)) as new_conn,
@@ -314,71 +328,24 @@ def test_sub_routing_loop_unexpected_error_logged_as_error(routing_client):
     )
 
 
-def test_sub_routing_loop_empty_frame_does_not_halt(routing_client):
-    """LAMGTO-59: a zero-length data frame on a live socket is not JSON. Parsing
-    it raises orjson.JSONDecodeError, which is not a transient socket error, so
-    the generic handler logs ERROR and sets wss_conn_halted — tearing the socket
-    down and resubscribing every subscription. A still-connected empty frame
-    must be skipped. websocket-client returns "" for a CLOSE frame only after
-    it has set connected=False; ""/b"" with connected=True is a data frame."""
+def test_sub_routing_loop_own_close_does_not_warn(routing_client):
+    """close() sets `closing` before the server's CLOSE frame comes back. That is our
+    own shutdown, not a peer reset: it must not log a warning or reconnect."""
     gql = routing_client
-    gql._conn.connected = True
-    frames = [b"", ""]
 
-    def _recv_then_close():
-        if frames:
-            return frames.pop(0)
+    def _recv_during_close():
         gql.closing = True
-        return b'{"type":"pong"}'
+        return websocket.ABNF.OPCODE_CLOSE, b"\x03\xe8"
 
-    gql._conn.recv.side_effect = _recv_then_close
+    gql._conn.recv_data.side_effect = _recv_during_close
 
     with patch.object(gql, "_new_conn") as new_conn, _capture_logs() as records:
         _run_routing_loop(gql)
 
-    assert frames == [], "every empty frame must be consumed, not left unparsed"
     assert gql.wss_conn_halted is False
     new_conn.assert_not_called()
-    # Each returned frame, empty or not, must restore the shared socket timeout.
-    # Leaving it at the 0.5s poll timeout makes a later ping send time out.
-    assert [c.args[0] for c in gql._conn.settimeout.call_args_list] == [
-        0.5,
-        gql.websocket_timeout,
-        0.5,
-        gql.websocket_timeout,
-        0.5,
-        gql.websocket_timeout,
-    ]
-    assert not any(level == LogLevel.ERROR for level, msg in records)
-    assert not any("Some error trying to receive WSS" in msg for _, msg in records)
-    assert not any("invalid WSS message" in msg for _, msg in records)
-    assert any(
-        level == LogLevel.DEBUG and "zero-length" in msg for level, msg in records
-    )
-
-
-def test_sub_routing_loop_close_frame_halts_as_warning(routing_client):
-    """websocket-client returns "" for a CLOSE frame after setting connected=False.
-    That empty recv is a real peer close, not keepalive: log WARNING and
-    reconnect, do not parse it and do not log ERROR."""
-    gql = routing_client
-    gql._conn.connected = False
-    gql._conn.recv.return_value = ""
-
-    with (
-        patch.object(gql, "_new_conn", side_effect=_stop_loop_on(gql)) as new_conn,
-        _capture_logs() as records,
-    ):
-        _run_routing_loop(gql)
-
-    assert gql.wss_conn_halted is True
-    assert new_conn.called
-    assert any(
-        level == LogLevel.WARNING and "reset or closed by peer" in msg
-        for level, msg in records
-    )
     assert not any(
-        level == LogLevel.ERROR and "Some error trying to receive WSS" in msg
+        level == LogLevel.WARNING and "reset or closed by peer" in msg
         for level, msg in records
     )
 
@@ -387,7 +354,7 @@ def test_sub_routing_loop_malformed_json_still_halts(routing_client):
     """A non-empty payload that is not JSON is still a protocol error: log ERROR
     and halt. Only a zero-length frame is skipped (LAMGTO-59)."""
     gql = routing_client
-    gql._conn.recv.return_value = b"{not-json"
+    gql._conn.recv_data.return_value = _text(b"{not-json")
 
     with (
         patch.object(gql, "_new_conn", side_effect=_stop_loop_on(gql)) as new_conn,
@@ -410,9 +377,9 @@ def test_sub_routing_loop_valid_message_does_not_halt(routing_client):
 
     def _recv_then_close():
         gql.closing = True
-        return b'{"type":"pong"}'
+        return _text(b'{"type":"pong"}')
 
-    gql._conn.recv.side_effect = _recv_then_close
+    gql._conn.recv_data.side_effect = _recv_then_close
 
     with patch.object(gql, "_new_conn") as new_conn, _capture_logs() as records:
         _run_routing_loop(gql)
@@ -421,6 +388,203 @@ def test_sub_routing_loop_valid_message_does_not_halt(routing_client):
     new_conn.assert_not_called()
     assert not any(level == LogLevel.ERROR for level, msg in records)
     assert not any("invalid WSS message" in msg for level, msg in records)
+
+
+@contextmanager
+def _ws_server(*scripts):
+    """A REAL local graphql-transport-ws server: its n-th connection runs the n-th
+    script, then stays open until the client closes it."""
+    pending = iter(scripts)
+
+    def handle(ws):
+        next(pending)(ws)
+        for _ in ws:
+            pass
+
+    with serve(handle, "127.0.0.1", 0, subprotocols=["graphql-transport-ws"]) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"ws://127.0.0.1:{server.socket.getsockname()[1]}"
+
+
+def _accept(ws):
+    """The server's side up to the client's first subscription. Returns its id."""
+    ws.recv()  # connection_init
+    ws.send('{"type":"connection_ack"}')
+    return json.loads(ws.recv())["id"]
+
+
+def _send_event(ws, sub_id, thing):
+    payload = {"data": {"thing": {"id": thing}}}
+    ws.send(json.dumps({"id": sub_id, "type": "next", "payload": payload}))
+
+
+@contextmanager
+def _subscribed_client(*scripts):
+    """A real client with one subscription to `_ws_server(*scripts)`. Yields the
+    client and the queue its events arrive in."""
+    events = queue.Queue()
+    Singleton._instances.pop(GraphQLClient, None)
+    gql = GraphQLClient()
+    with _ws_server(*scripts) as url:
+        gql.addEnvironment("local", url="http://ex", wss=url, default=True)
+        gql.subscribe("subscription { thing { id } }", callback=events.put)
+        try:
+            yield gql, events
+            gql.close()
+        finally:
+            # After a failure, end the client's threads: they aren't daemons, and
+            # would keep the test run from ever finishing.
+            gql.closing = True
+            for sub in gql.subs.values():
+                sub["kill"] = True
+            gql._close_conn()
+            Singleton._instances.pop(GraphQLClient, None)
+
+
+def test_empty_message_keeps_the_subscription():
+    """LAMGTO-59: an empty message is not JSON, so the router used to log an ERROR
+    and reconnect, missing every event until it had subscribed again."""
+
+    def send_empty_messages_then_an_event(ws):
+        sub_id = _accept(ws)
+        ws.send("")
+        ws.send(b"")
+        _send_event(ws, sub_id, "after the empty ones")
+
+    with _subscribed_client(send_empty_messages_then_an_event) as (_, events):
+        assert events.get(timeout=5) == "after the empty ones"
+
+
+def test_server_close_reconnects_and_says_why():
+    """FEMSA-79: a CLOSE frame used to be parsed as an empty JSON message, an ERROR
+    that hid why the server closed. The old socket also stayed open: after a CLOSE
+    frame, websocket-client's own close() does nothing."""
+    close_now = threading.Event()
+
+    def shut_down(ws):
+        _accept(ws)
+        close_now.wait(5)
+        ws.close(1001, "Server shutting down")
+
+    def send_an_event(ws):
+        _send_event(ws, _accept(ws), "after reconnecting")
+
+    with (
+        _capture_logs() as records,
+        _subscribed_client(shut_down, send_an_event) as (gql, events),
+    ):
+        old_conn = gql._conn
+        close_now.set()
+        assert events.get(timeout=5) == "after reconnecting"
+
+    assert old_conn.sock is None, "the old socket must be closed on reconnect"
+    assert any(
+        level == LogLevel.WARNING and "close frame 1001: Server shutting down" in msg
+        for level, msg in records
+    )
+    assert not any(
+        level == LogLevel.ERROR and "Some error trying to receive WSS" in msg
+        for level, msg in records
+    )
+
+
+def test_connection_lost_while_resubscribing_is_retried():
+    """A server that goes away again before the client has resubscribed makes the
+    subscribe fail. That used to end the router thread: nothing reconnected after
+    that, and every subscription stayed silent until the process restarted."""
+    close_now = threading.Event()
+
+    def shut_down(ws):
+        _accept(ws)
+        close_now.wait(5)
+        ws.close(1001, "Server shutting down")
+
+    def acknowledge_only(ws):
+        ws.recv()  # connection_init
+        ws.send('{"type":"connection_ack"}')
+
+    def send_an_event_to_each(ws):
+        _send_event(ws, _accept(ws), "first")
+        _send_event(ws, json.loads(ws.recv())["id"], "second")
+
+    with _subscribed_client(shut_down, acknowledge_only, send_an_event_to_each) as (
+        gql,
+        events,
+    ):
+        gql.subscribe("subscription { other { id } }", callback=events.put)
+        send_subscribe = gql._start
+        failures = iter(
+            [
+                ConnectionResetError(104, "Connection reset by peer"),
+                websocket.WebSocketTimeoutException("timed out"),
+            ]
+        )
+
+        def fail_on_the_second_connection(payload, sub_id):
+            failure = next(failures, None)
+            if failure:
+                raise failure
+            send_subscribe(payload, sub_id)
+
+        with patch.object(gql, "_start", fail_on_the_second_connection):
+            close_now.set()
+            assert {events.get(timeout=5), events.get(timeout=5)} == {"first", "second"}
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+@pytest.mark.parametrize("router_stopped", [False, True])
+def test_reset_reconnects_and_restores_the_subscriptions(router_stopped):
+    """With the router stopped, resetSubsConnection() used to start the same thread
+    again, which Python does not allow: it logged "Failed connecting" however healthy
+    the server was."""
+
+    def stay_quiet(ws):
+        _accept(ws)
+
+    def send_an_event(ws):
+        _send_event(ws, _accept(ws), "after the reset")
+
+    with _subscribed_client(stay_quiet, send_an_event) as (gql, events):
+        if router_stopped:
+            with patch.object(gql, "_recv", side_effect=SystemExit):
+                gql.sub_router_thread.join(5)
+            assert not gql.sub_router_thread.is_alive()
+
+        assert gql.resetSubsConnection() is True
+        assert events.get(timeout=5) == "after the reset"
+
+
+def test_reset_during_a_reconnect_does_not_fail(routing_client):
+    """Between closing the old socket and opening the new one, self._conn is None."""
+    gql = routing_client
+    gql._conn = None
+    gql.sub_router_thread = threading.current_thread()  # alive, busy reconnecting
+
+    assert gql.resetSubsConnection() is True
+
+
+def test_handshake_closed_by_the_server_says_why():
+    """A server that closes instead of acknowledging the connection must not look
+    like one that sent invalid JSON."""
+
+    def reject(ws):
+        ws.recv()  # connection_init
+        ws.close(4403, "Forbidden")
+
+    Singleton._instances.pop(GraphQLClient, None)
+    gql = GraphQLClient()
+    with _ws_server(reject) as url:
+        gql.addEnvironment("local", url="http://ex", wss=url, default=True)
+        gql._conn = websocket.create_connection(
+            url, subprotocols=["graphql-transport-ws"]
+        )
+        with pytest.raises(
+            websocket.WebSocketConnectionClosedException,
+            match="close frame 4403: Forbidden",
+        ):
+            gql._conn_init()
+        gql._close_conn()
+    Singleton._instances.pop(GraphQLClient, None)
 
 
 def test_ping_pong_connection_reset_logged_as_warning(routing_client):
@@ -556,16 +720,12 @@ def test_ping_pong_skips_while_socket_is_cleared(routing_client):
     gql = routing_client
     gql.pingIntervalTime = -1  # ping every iteration, independent of the clock
     gql._conn = None
+    turns = itertools.count(1)
 
-    sleep_calls = [0]
-
-    def sleepy(*args):
-        sleep_calls[0] += 1
-        if sleep_calls[0] > 2:
-            gql.closing = True
-        return None
-
-    with patch("time.sleep", side_effect=sleepy), _capture_logs() as records:
+    with (
+        patch("time.sleep", side_effect=_stop_ping_after(gql, lambda: next(turns) > 2)),
+        _capture_logs() as records,
+    ):
         _run_ping_pong(gql)
 
     assert gql.wss_conn_halted is False

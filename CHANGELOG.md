@@ -2,7 +2,12 @@
 
 ## [3.10.3] - 2026-12-30
 
-- [Fixed] A zero-length WSS frame no longer logs ERROR and resubscribes every subscription. `websocket-client.recv()` returns `""` for a CLOSE frame (socket already disconnected) and `""`/`b""` for an empty data frame on a live socket. `orjson.loads` on that raises `JSONDecodeError`, which missed `_is_transient_ws_error`, so the router logged ERROR and set `wss_conn_halted`. A disconnected socket still reconnects, at WARNING. A live empty frame is skipped at DEBUG, and the socket timeout is restored so a stream of them does not leave the shared socket on the 0.5s poll. A non-empty payload that is not JSON still halts at ERROR. (LAMGTO-59)
+- [Fixed] When the server closes a subscription connection, `pygqlc` no longer reports it as an ERROR with a `JSONDecodeError`. It still reconnects and subscribes again, and now logs a WARNING with the server's close code and reason, such as `close frame 1001: Server shutting down`. If the server closes before accepting the connection, the error's traceback names that close too. (FEMSA-79, LAMGTO-59)
+- [Fixed] If the connection drops again while `pygqlc` is restoring its subscriptions, for example during a rolling deploy, it now tries again. It used to stop reconnecting for good: no subscription received anything until the process was restarted.
+- [Fixed] `resetSubsConnection()` recovers a client that has stopped receiving that way. It used to log `Failed connecting to ...` every time, even with a healthy server. It also no longer raises an error when called during a reconnect.
+- [Fixed] An empty message from the server is ignored. It used to restart the connection and every subscription on it. (LAMGTO-59)
+- [Fixed] Reconnecting closes the old socket. When the server had closed the connection, it used to stay open until Python's garbage collector ran.
+- [Dependencies] Added `websockets` to the development tools: the tests for these cases run against a real local server.
 
 ## [3.10.2] - 2026-12-29
 

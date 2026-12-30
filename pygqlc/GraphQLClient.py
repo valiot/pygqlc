@@ -56,6 +56,15 @@ def _is_transient_ws_error(exc):
     return isinstance(exc, OSError) and exc.errno in _DEAD_SOCKET_ERRNOS
 
 
+def _close_reason(payload):
+    """What a CLOSE frame says: a 2-byte code, then an optional text."""
+    if not payload:
+        return "close frame without a code"
+    code = int.from_bytes(payload[:2], "big")
+    reason = payload[2:].decode("utf-8")
+    return f"close frame {code}: {reason}" if reason else f"close frame {code}"
+
+
 class _RequestSentTrace:
     """httpcore `trace` callback that records whether the request was written
     in full (the end of the body for HTTP/1.1, END_STREAM for HTTP/2). A server
@@ -580,7 +589,6 @@ class GraphQLClient(metaclass=Singleton):
                             "WSS Reconnection succeeded, attempting resubscription to lost subs",
                         )
                         self._resubscribe_all()
-                        log(LogLevel.INFO, "finished resubscriptions")
                         reconnect_delay = 1.0  # Reset delay on success
                     else:
                         # Use exponential backoff for reconnection attempts (up to 5 seconds)
@@ -607,37 +615,27 @@ class GraphQLClient(metaclass=Singleton):
                 del self.subs[sub_id]
 
             try:
+                # Short, so this loop still notices a halt or an unsubscribe
+                # while no message arrives. Pings share the socket and this
+                # timeout, but would only reach it with a full send buffer.
                 self._conn.settimeout(0.5)
-                raw = self._conn.recv()
-                # Restore before any branch. The ping thread shares this socket,
-                # and a stream of empty frames must not leave it on the 0.5s poll.
-                self._conn.settimeout(self.websocket_timeout)
-                # websocket-client returns "" for a CLOSE frame (and has already
-                # marked the socket disconnected) and ""/b"" for a zero-length
-                # data frame on a live socket. orjson.loads raises JSONDecodeError
-                # on either, which is not a transient socket error, so both used
-                # to log ERROR and halt. A close must reconnect; a live empty
-                # frame must not — that reconnect drops in-flight subscriptions.
-                if not raw:
-                    if getattr(self._conn, "connected", True) is False:
-                        if not self.closing:
-                            log(
-                                LogLevel.WARNING,
-                                "WSS connection reset or closed by peer",
-                            )
-                            self.wss_conn_halted = True
-                    else:
-                        log(LogLevel.DEBUG, "ignoring zero-length WSS frame")
-                        time.sleep(self.poll_interval)
+                payload = self._recv()
+                if not payload:
+                    # Halting here would drop every subscription over a message
+                    # that carries nothing.
+                    log(LogLevel.DEBUG, "ignoring zero-length WSS frame")
                     continue
-                message = orjson.loads(raw)
+                message = orjson.loads(payload)
             except (TimeoutError, websocket.WebSocketTimeoutException):
                 time.sleep(self.poll_interval)
                 continue
             except Exception as e:
                 if not self.closing:
                     if _is_transient_ws_error(e):
-                        log(LogLevel.WARNING, "WSS connection reset or closed by peer")
+                        log(
+                            LogLevel.WARNING,
+                            f"WSS connection reset or closed by peer: {e!r}",
+                        )
                     else:
                         log(LogLevel.ERROR, "Some error trying to receive WSS")
                     self.wss_conn_halted = True
@@ -695,15 +693,27 @@ class GraphQLClient(metaclass=Singleton):
         self.subs.clear()
 
         # Resubscribe using the saved information
+        lost = None
         for sub_id, sub_info in old_subs.items():
-            self.subscribe(
-                query=sub_info["query"],
-                variables=sub_info["variables"],
-                callback=sub_info["callback"],
-                on_error_callback=sub_info["on_error_callback"],
-                flatten=sub_info["flatten"],
-                _id=sub_id,
-            )
+            try:
+                self.subscribe(
+                    query=sub_info["query"],
+                    variables=sub_info["variables"],
+                    callback=sub_info["callback"],
+                    on_error_callback=sub_info["on_error_callback"],
+                    flatten=sub_info["flatten"],
+                    _id=sub_id,
+                )
+            except (OSError, websocket.WebSocketException) as e:
+                # The connection dropped again. Raising would end the router
+                # thread, and nothing else reconnects. subscribe() registers before
+                # it sends, so the next reconnect restores this subscription too.
+                lost = e
+        if lost:
+            log(LogLevel.WARNING, f"WSS connection lost while resubscribing: {lost!r}")
+            self.wss_conn_halted = True
+        else:
+            log(LogLevel.INFO, "finished resubscriptions")
 
     def _subscription_loop(self, _cb, _id, _ecb):
         self.subs[_id].update({"running": True, "starting": False})
@@ -791,6 +801,9 @@ class GraphQLClient(metaclass=Singleton):
         if self._conn is not None:
             try:
                 self._conn.close()
+                # close() does nothing once the server has sent a CLOSE frame, and
+                # the socket would stay open until the garbage collector ran.
+                self._conn.shutdown()
             except Exception as e:
                 # Expected on an already-broken/half-open socket; the close is
                 # best-effort, so log at debug and continue clearing the handle.
@@ -877,9 +890,21 @@ class GraphQLClient(metaclass=Singleton):
     def _waiting_connection_ack(self):
         self._conn.settimeout(self.ack_timeout)
         # set timeout to raise Exception websocket.WebSocketTimeoutException
-        message = orjson.loads(self._conn.recv())
+        message = orjson.loads(self._recv())
         if message["type"] == CONNECTION_ACK_TYPE:
             pass  # Connection Ack with the server
+
+    def _recv(self):
+        """Next message from the server, as bytes.
+
+        websocket-client's recv() returns "" both for an empty message and for a
+        CLOSE frame. Raising on the latter tells them apart, and carries the
+        server's reason for closing into the log.
+        """
+        opcode, payload = self._conn.recv_data()
+        if opcode == websocket.ABNF.OPCODE_CLOSE:
+            raise websocket.WebSocketConnectionClosedException(_close_reason(payload))
+        return payload
 
     def _ping_pong(self):
         self.pingTimer = time.time()
@@ -936,29 +961,23 @@ class GraphQLClient(metaclass=Singleton):
     def resetSubsConnection(self):
         """This function resets all subscriptions connections.
 
+        The router thread reconnects and resubscribes in the background, and keeps
+        trying until it succeeds.
+
         Returns:
-            (boolean): Returns if the reconnection has been possible.
+            (boolean): False if there was no connection to reset.
         """
         if not self.sub_router_thread:
             log(LogLevel.INFO, "connection not stablished, nothing to reset")
             return False
-        if (
-            self.sub_router_thread.is_alive()
-        ):  # check that _sub_routing_loop() is running
-            self._conn.close()  # forces connection halted (wss_conn_halted)
-            return True
-        # in case for some reason _sub_routing_loop() is not running
-        if self._new_conn():
-            log(
-                LogLevel.INFO,
-                "WSS Reconnection succeeded, attempting resubscription to lost subs",
-            )
-            self._resubscribe_all()
-            log(LogLevel.INFO, "finished resubscriptions")
-            return True
-        else:
-            log(LogLevel.ERROR, "Reconnection has not been possible")
-            return False
+        # The router owns the socket: it may be replacing it right now, so ask it to
+        # reconnect instead of closing the socket from here.
+        self.wss_conn_halted = True
+        if not self.sub_router_thread.is_alive():
+            # It stopped for some reason, and a finished thread can't be restarted.
+            self.sub_router_thread = threading.Thread(target=self._sub_routing_loop)
+            self.sub_router_thread.start()
+        return True
 
     # * END SUBSCRIPTION functions ******************************
 

@@ -31,6 +31,7 @@ dev = [
     "twine>=6.1",
     "sphinx>=8.2",
     "sphinx-rtd-theme>=3.0",
+    "websockets>=17.4",
 ]
 
 [build-system]
