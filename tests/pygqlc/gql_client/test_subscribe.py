@@ -406,11 +406,18 @@ def _ws_server(*scripts):
         yield f"ws://127.0.0.1:{server.socket.getsockname()[1]}"
 
 
+def _next_subscription(ws):
+    """Wait for the client's next subscribe message. Returns its id."""
+    while (message := json.loads(ws.recv()))["type"] != "subscribe":
+        pass
+    return message["id"]
+
+
 def _accept(ws):
     """The server's side up to the client's first subscription. Returns its id."""
     ws.recv()  # connection_init
     ws.send('{"type":"connection_ack"}')
-    return json.loads(ws.recv())["id"]
+    return _next_subscription(ws)
 
 
 def _send_event(ws, sub_id, thing):
@@ -419,15 +426,19 @@ def _send_event(ws, sub_id, thing):
 
 
 @contextmanager
-def _subscribed_client(*scripts):
+def _subscribed_client(*scripts, callback=None, on_error_callback=None):
     """A real client with one subscription to `_ws_server(*scripts)`. Yields the
-    client and the queue its events arrive in."""
+    client and the queue its events arrive in, unless they go to `callback`."""
     events = queue.Queue()
     Singleton._instances.pop(GraphQLClient, None)
     gql = GraphQLClient()
     with _ws_server(*scripts) as url:
         gql.addEnvironment("local", url="http://ex", wss=url, default=True)
-        gql.subscribe("subscription { thing { id } }", callback=events.put)
+        gql.subscribe(
+            "subscription { thing { id } }",
+            callback=callback or events.put,
+            on_error_callback=on_error_callback,
+        )
         try:
             yield gql, events
             gql.close()
@@ -505,7 +516,7 @@ def test_connection_lost_while_resubscribing_is_retried():
 
     def send_an_event_to_each(ws):
         _send_event(ws, _accept(ws), "first")
-        _send_event(ws, json.loads(ws.recv())["id"], "second")
+        _send_event(ws, _next_subscription(ws), "second")
 
     with _subscribed_client(shut_down, acknowledge_only, send_an_event_to_each) as (
         gql,
@@ -513,20 +524,14 @@ def test_connection_lost_while_resubscribing_is_retried():
     ):
         gql.subscribe("subscription { other { id } }", callback=events.put)
         send_subscribe = gql._start
-        failures = iter(
-            [
-                ConnectionResetError(104, "Connection reset by peer"),
-                websocket.WebSocketTimeoutException("timed out"),
-            ]
-        )
+        failures = iter([websocket.WebSocketTimeoutException("timed out")])
 
-        def fail_on_the_second_connection(payload, sub_id):
-            failure = next(failures, None)
-            if failure:
+        def fail_once(payload, sub_id):
+            for failure in failures:
                 raise failure
             send_subscribe(payload, sub_id)
 
-        with patch.object(gql, "_start", fail_on_the_second_connection):
+        with patch.object(gql, "_start", fail_once):
             close_now.set()
             assert {events.get(timeout=5), events.get(timeout=5)} == {"first", "second"}
 
@@ -641,6 +646,117 @@ def test_unsubscribing_while_disconnected_is_final():
 
         assert events.get(timeout=5) == "for the one that is left"
         assert list(gql.subs) == ["2"]
+
+
+def test_unsubscribing_during_a_reconnect_is_final():
+    """The router had already noted which subscriptions to restore, so one cancelled
+    right then came back."""
+
+    def send_an_event(ws):
+        _send_event(ws, _accept(ws), "for the first one")
+
+    with _subscribed_client(_accept, send_an_event) as (gql, events):
+        gql.subscribe("subscription { other { id } }", callback=events.put)
+        send_subscribe = gql._start
+
+        def cancel_the_second_one_first(payload, sub_id):
+            gql.subs["2"]["unsub"]()
+            send_subscribe(payload, sub_id)
+
+        with patch.object(gql, "_start", cancel_the_second_one_first):
+            gql.resetSubsConnection()
+            assert events.get(timeout=5) == "for the first one"
+
+        assert list(gql.subs) == ["1"]
+
+
+def test_unsubscribing_while_it_is_requested_again_reaches_the_server():
+    """The cancellation goes out just before the new request, which would leave the
+    server sending events that nobody receives."""
+    after_the_request = queue.Queue()
+
+    def read_on(ws):
+        _accept(ws)
+        after_the_request.put(json.loads(ws.recv()))
+
+    with _subscribed_client(_accept, read_on) as (gql, _):
+        send_subscribe = gql._start
+
+        def cancel_it_first(payload, sub_id):
+            gql.subs[sub_id]["unsub"]()
+            send_subscribe(payload, sub_id)
+
+        with patch.object(gql, "_start", cancel_it_first):
+            gql.resetSubsConnection()
+            assert after_the_request.get(timeout=5) == {"id": "1", "type": "complete"}
+
+
+def test_reconnecting_keeps_pending_events_and_one_callback_at_a_time():
+    """Each reconnect used to start a new thread per subscription. A slow callback then
+    ran twice at once, and the events waiting behind it were lost."""
+    callback_started, let_it_finish = threading.Event(), threading.Event()
+    received = queue.Queue()
+
+    def send_two_and_close(ws):
+        sub_id = _accept(ws)
+        _send_event(ws, sub_id, "slow")
+        _send_event(ws, sub_id, "waiting")
+        callback_started.wait(5)
+        ws.close(1001, "Server shutting down")
+
+    def send_another(ws):
+        _send_event(ws, _accept(ws), "after reconnecting")
+        let_it_finish.set()
+
+    def slow_callback(event):
+        callback_started.set()
+        let_it_finish.wait(5)
+        received.put((event, threading.current_thread()))
+
+    with _subscribed_client(send_two_and_close, send_another, callback=slow_callback):
+        events, threads = zip(*(received.get(timeout=5) for _ in range(3)))
+
+    assert events == ("slow", "waiting", "after reconnecting")
+    assert len(set(threads)) == 1
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_reconnecting_revives_a_subscription_whose_thread_failed():
+    """An error callback that raises ends its subscription's thread."""
+    failed = threading.Event()
+
+    def send_an_error(ws):
+        sub_id = _accept(ws)
+        ws.send(json.dumps({"id": sub_id, "type": "error", "payload": []}))
+
+    def send_an_event(ws):
+        _send_event(ws, _accept(ws), "after reconnecting")
+
+    def fail(message):
+        failed.set()
+        raise ValueError("bug in the error callback")
+
+    with _subscribed_client(send_an_error, send_an_event, on_error_callback=fail) as (
+        gql,
+        events,
+    ):
+        assert failed.wait(5)
+        gql.subs["1"]["thread"].join(5)
+
+        gql.resetSubsConnection()
+
+        assert events.get(timeout=5) == "after reconnecting"
+
+
+def test_closing_a_connection_leaves_its_replacement_alone(routing_client):
+    """The router can finish reconnecting while close() is still closing the old one."""
+    gql = routing_client
+    replacement = MagicMock()
+    gql._conn.shutdown.side_effect = lambda: setattr(gql, "_conn", replacement)
+
+    gql._close_conn()
+
+    assert gql._conn is replacement
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")

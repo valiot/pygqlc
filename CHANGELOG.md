@@ -7,7 +7,8 @@
 - [Fixed] `resetSubsConnection()` recovers a client that has stopped receiving that way. It used to log `Failed connecting to ...` every time, even with a healthy server. It also no longer raises an error when called during a reconnect.
 - [Fixed] An empty message from the server is ignored. It used to restart the connection and every subscription on it. (LAMGTO-59)
 - [Fixed] `close()` works while the client is disconnected or reconnecting, and the client can be used again after it. It used to raise an error and leave threads running, or a connection open.
-- [Fixed] Unsubscribing while disconnected no longer raises an error, and the subscription no longer comes back with the next connection.
+- [Fixed] Unsubscribing while disconnected or reconnecting no longer raises an error, and the subscription no longer comes back with the next connection.
+- [Fixed] A reconnect no longer loses the events waiting behind a slow callback, and no longer runs that callback twice at the same time.
 - [Fixed] Reconnecting closes the old socket. When the server had closed the connection, it used to stay open until Python's garbage collector ran.
 - [Dependencies] Added `websockets` to the development tools: the tests for these cases run against a real local server.
 

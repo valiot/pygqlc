@@ -525,8 +525,6 @@ class GraphQLClient(metaclass=Singleton):
                 log(LogLevel.ERROR, "Error creating WSS connection for subscription")
                 return None
 
-        _cb = callback if callback is not None else self._on_message
-        _ecb = on_error_callback
         _id = self._registerSub(_id)
 
         # ! Create unsubscribe function for this specific thread:
@@ -535,9 +533,7 @@ class GraphQLClient(metaclass=Singleton):
 
         self.subs[_id].update(
             {
-                "thread": threading.Thread(
-                    target=self._subscription_loop, args=(_cb, _id, _ecb)
-                ),
+                "thread": self._sub_thread(_id, callback, on_error_callback),
                 "flatten": flatten,
                 "queue": [],
                 "runs": 0,
@@ -552,6 +548,12 @@ class GraphQLClient(metaclass=Singleton):
         payload = {"query": query, "variables": variables}
         self._start(payload, _id)
         return unsubscribe
+
+    def _sub_thread(self, _id, callback, on_error_callback):
+        _cb = callback if callback is not None else self._on_message
+        return threading.Thread(
+            target=self._subscription_loop, args=(_cb, _id, on_error_callback)
+        )
 
     def _unsubscribe(self, _id):
         sub = self.subs.get(_id)
@@ -603,7 +605,7 @@ class GraphQLClient(metaclass=Singleton):
 
             # Process terminated subscriptions
             to_del = []
-            for sub_id, sub in self.subs.items():
+            for sub_id, sub in list(self.subs.items()):
                 if (sub["kill"] or not sub["running"]) and not sub["starting"]:
                     # Don't block if thread is already dead
                     if sub["thread"].is_alive():
@@ -666,53 +668,34 @@ class GraphQLClient(metaclass=Singleton):
             time.sleep(self.poll_interval)
 
     def _resubscribe_all(self):
-        # Copy subscription info before killing threads
-        old_subs = {
-            sub_id: {
-                "query": sub.get("query"),
-                "variables": sub.get("variables"),
-                "callback": sub.get("callback"),
-                "on_error_callback": sub.get("on_error_callback"),
-                "flatten": sub.get("flatten"),
-            }
-            for sub_id, sub in self.subs.items()
-            if not sub["kill"]  # cancelled while disconnected, or ended by the server
-        }
+        """Request every subscription again, on the new connection.
 
-        # First, signal all threads to stop
-        for sub in self.subs.values():
-            sub["kill"] = True
-
-        # Then join all threads with timeout to avoid blocking indefinitely
-        for sub_id, sub in self.subs.items():
-            if sub["thread"].is_alive():
-                sub["thread"].join(0.5)
-
-        # Clear existing subscriptions
-        self.subs.clear()
-
-        # Resubscribe using the saved information
-        lost = None
-        for sub_id, sub_info in old_subs.items():
-            try:
-                self.subscribe(
-                    query=sub_info["query"],
-                    variables=sub_info["variables"],
-                    callback=sub_info["callback"],
-                    on_error_callback=sub_info["on_error_callback"],
-                    flatten=sub_info["flatten"],
-                    _id=sub_id,
+        Only the request depends on the connection. The threads and the events they
+        haven't processed yet stay as they are.
+        """
+        for sub_id, sub in list(self.subs.items()):
+            # Cancelled, ended by the server, or about to be requested by subscribe().
+            if sub["kill"] or sub["starting"]:
+                continue
+            if not sub["thread"].is_alive():
+                # Its error callback failed, for example.
+                sub["thread"] = self._sub_thread(
+                    sub_id, sub["callback"], sub["on_error_callback"]
                 )
+                sub["thread"].start()
+            try:
+                self._start(
+                    {"query": sub["query"], "variables": sub["variables"]}, sub_id
+                )
+                if sub["kill"]:  # cancelled just now
+                    self._stop(sub_id)
             except (OSError, websocket.WebSocketException) as e:
-                # The connection dropped again. Raising would end the router
-                # thread, and nothing else reconnects. subscribe() registers before
-                # it sends, so the next reconnect restores this subscription too.
-                lost = e
-        if lost:
-            log(LogLevel.WARNING, f"WSS connection lost while resubscribing: {lost!r}")
-            self.wss_conn_halted = True
-        else:
-            log(LogLevel.INFO, "finished resubscriptions")
+                # The connection dropped again, so the next one starts over. Raising
+                # would end the router thread, and nothing else reconnects.
+                log(LogLevel.WARNING, f"WSS connection lost while resubscribing: {e!r}")
+                self.wss_conn_halted = True
+                return
+        log(LogLevel.INFO, "finished resubscriptions")
 
     def _subscription_loop(self, _cb, _id, _ecb):
         self.subs[_id].update({"running": True, "starting": False})
@@ -797,16 +780,19 @@ class GraphQLClient(metaclass=Singleton):
         point is to send a FIN so the server tears down any stale subscription
         rather than orphaning the socket on reconnect.
         """
-        if self._conn is not None:
-            try:
-                self._conn.close()
-                # close() does nothing once the server has sent a CLOSE frame, and
-                # the socket would stay open until the garbage collector ran.
-                self._conn.shutdown()
-            except Exception as e:
-                # Expected on an already-broken/half-open socket; the close is
-                # best-effort, so log at debug and continue clearing the handle.
-                log(LogLevel.DEBUG, f"Ignoring error closing stale WSS connection: {e}")
+        conn = self._conn
+        if conn is None:
+            return
+        try:
+            conn.close()
+            # close() does nothing once the server has sent a CLOSE frame, and the
+            # socket would stay open until the garbage collector ran.
+            conn.shutdown()
+        except Exception as e:
+            # Expected on an already-broken/half-open socket; the close is
+            # best-effort, so log at debug and continue clearing the handle.
+            log(LogLevel.DEBUG, f"Ignoring error closing stale WSS connection: {e}")
+        if self._conn is conn:  # another thread may have replaced it meanwhile
             self._conn = None
 
     def _new_conn(self):
