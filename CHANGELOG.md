@@ -1,11 +1,9 @@
 # CHANGELOG
 
-## [Unreleased]
-
-<!-- When you release, rename this heading to the new version: the publish workflow copies that
-section into the GitHub release. -->
+## [3.10.2] - 2026-12-29
 
 - [Changed] CI: Copilot reviews pull requests in full again: they run on GitHub's runners.
+- [Dependencies] Refreshed dependencies within allowed ranges (`httpx` 0.28.1 → 0.29.0, plus development tools and transitive); `uv.lock` updated. The ranges didn't change, so installing `pygqlc` gives the same code and requirements as 3.10.1.
 
 ## [3.10.1] - 2026-11-02
 
