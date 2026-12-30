@@ -370,6 +370,28 @@ def test_sub_routing_loop_malformed_json_still_halts(routing_client):
     )
 
 
+def test_sub_routing_loop_restores_configured_timeout(routing_client):
+    """The 0.5s poll must not stick. setTimeoutWebsocket / timeoutWebsocket
+    have to apply again after each receive, including a poll that times out."""
+    gql = routing_client
+    gql.websocket_timeout = 120
+    polls = [0]
+
+    def _timeout_then_message():
+        polls[0] += 1
+        if polls[0] == 1:
+            raise websocket.WebSocketTimeoutException("timed out")
+        gql.closing = True
+        return _text(b'{"type":"pong"}')
+
+    gql._conn.recv_data.side_effect = _timeout_then_message
+
+    _run_routing_loop(gql)
+
+    timeouts = [call.args[0] for call in gql._conn.settimeout.call_args_list]
+    assert timeouts == [0.5, 120, 0.5, 120]
+
+
 def test_sub_routing_loop_valid_message_does_not_halt(routing_client):
     """Regression: a well-formed dict message routes normally without halting or
     triggering reconnection."""

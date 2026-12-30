@@ -6,6 +6,7 @@
 - [Fixed] If the connection drops again while `pygqlc` is restoring its subscriptions, for example during a rolling deploy, it now tries again. It used to stop reconnecting for good: no subscription received anything until the process was restarted.
 - [Fixed] `resetSubsConnection()` recovers a client that has stopped receiving that way. It used to log `Failed connecting to ...` every time, even with a healthy server. It also no longer raises an error when called during a reconnect.
 - [Fixed] An empty message from the server is ignored. It used to restart the connection and every subscription on it. (LAMGTO-59)
+- [Fixed] The subscription router puts the configured websocket timeout back after each poll. It used to leave the socket at 0.5s, so `setTimeoutWebsocket` stopped applying once a subscription was up.
 - [Fixed] Reconnecting closes the old socket. When the server had closed the connection, it used to stay open until Python's garbage collector ran.
 - [Dependencies] Added `websockets` to the development tools: the tests for these cases run against a real local server.
 

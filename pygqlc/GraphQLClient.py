@@ -616,10 +616,17 @@ class GraphQLClient(metaclass=Singleton):
 
             try:
                 # Short, so this loop still notices a halt or an unsubscribe
-                # while no message arrives. Pings share the socket and this
-                # timeout, but would only reach it with a full send buffer.
-                self._conn.settimeout(0.5)
-                payload = self._recv()
+                # while no message arrives. Put the configured timeout back
+                # afterwards: setTimeoutWebsocket must still apply between polls.
+                # Pings share the socket and are usually sent during recv, so
+                # they still see 0.5s unless the send buffer is full.
+                conn = self._conn
+                conn.settimeout(0.5)
+                try:
+                    payload = self._recv()
+                finally:
+                    if conn is self._conn and conn is not None:
+                        conn.settimeout(self.websocket_timeout)
                 if not payload:
                     # Halting here would drop every subscription over a message
                     # that carries nothing.
