@@ -66,14 +66,16 @@ The library will automatically use valiotlogging if available, and will fall bac
 ```python
 import os
 from pygqlc import GraphQLClient
+
 gql = GraphQLClient()
 gql.addEnvironment(
-    'dev',
-    url=os.environ.get('API'), # should be an https url
-    wss=os.environ.get('WSS'), # should be an ws/wss url
-    headers={'Authorization': f"Bearer {os.environ.get('TOKEN')}"},
+    "dev",
+    url=os.environ.get("API"),  # should be an https url
+    wss=os.environ.get("WSS"),  # should be an ws/wss url
+    headers={"Authorization": f"Bearer {os.environ.get('TOKEN')}"},
     ipv4_only=False,  # Set to True to force IPv4 connections (useful for environments with problematic IPv6)
-    default=True)
+    default=True,
+)
 ```
 
 #### From now on, you can access to the main API:
@@ -83,20 +85,20 @@ gql.addEnvironment(
 For queries:
 
 ```python
-query = '''
+query = """
 query{
   authors{
     name
   }
 }
-'''
-data, errors = gql.query( query )
+"""
+data, errors = gql.query(query)
 ```
 
 For mutations:
 
 ```python
-create_author = '''
+create_author = """
 mutation {
   createAuthor(){
     successful
@@ -104,17 +106,18 @@ mutation {
     result{id insertedAt}
   }
 }
-'''
-data, errors = gql.mutate( create_author )
+"""
+data, errors = gql.mutate(create_author)
 ```
 
 For subscriptions:
 
 ```python
 def on_auth_created(message):
-  print(message)
+    print(message)
 
-sub_author_created = '''
+
+sub_author_created = """
 subscription{
   authorCreated{
     successful
@@ -122,7 +125,7 @@ subscription{
     result{id insertedAt}
   }
 }
-'''
+"""
 # unsub may be None if subscription fails (no internet connection, host unreachable, bad subscription doc, etc)
 unsub = gql.subscribe(sub_author_created, callback=on_auth_created)
 ...
@@ -143,7 +146,7 @@ gql = GraphQLClient()
 # ... configure client ...
 
 try:
-    data, errors = gql.query('{ invalidQuery }')
+    data, errors = gql.query("{ invalidQuery }")
     # Process data if no errors
 except GQLResponseException as e:
     print(f"GraphQL error: {e.message}, Status: {e.status_code}")
@@ -164,7 +167,7 @@ All main methods from the API accept a `variables` param.
 it is a dictionary type and may include variables from your queries or mutations:
 
 ```python
-query_with_vars = '''
+query_with_vars = """
 query CommentsFromAuthor(
   $authorName: String!
   $limit: Int
@@ -184,14 +187,10 @@ query CommentsFromAuthor(
     }
   }
 }
-'''
+"""
 
 data, errors = gql.query(
-  query=query_with_vars,
-  variables={
-    "authorName": "Baruc",
-    "limit": 10
-  }
+    query=query_with_vars, variables={"authorName": "Baruc", "limit": 10}
 )
 ```
 
@@ -200,20 +199,10 @@ There is also an optional parameter `flatten` that simplifies the response forma
 ```python
 # From this:
 response = {
-  'data': {
-    'authors': [
-      { 'name': 'Baruc' },
-      { 'name': 'Juan' },
-      { 'name': 'Gerardo' }
-    ]
-  }
+    "data": {"authors": [{"name": "Baruc"}, {"name": "Juan"}, {"name": "Gerardo"}]}
 }
 # To this:
-authors = [
-  { 'name': 'Baruc' },
-  { 'name': 'Juan' },
-  { 'name': 'Gerardo' }
-]
+authors = [{"name": "Baruc"}, {"name": "Juan"}, {"name": "Gerardo"}]
 ```
 
 Simplifying the data access from this:
@@ -272,9 +261,9 @@ In some network environments, particularly on Linux systems, IPv6 connectivity i
 
 ```python
 gql.addEnvironment(
-    'dev',
+    "dev",
     url="https://api.example.com/graphql",
-    ipv4_only=True  # Force IPv4 connections
+    ipv4_only=True,  # Force IPv4 connections
 )
 ```
 
@@ -287,10 +276,12 @@ You can customize the logging behavior of pygqlc by using the `set_logger` funct
 ```python
 from pygqlc.logging import set_logger, LogLevel
 
+
 # Example: Create a custom logger that writes to a file
 def my_custom_logger(level, message, extra=None):
-    with open('pygqlc.log', 'a') as f:
+    with open("pygqlc.log", "a") as f:
         f.write(f"[{level.value}] {message}\n")
+
 
 # Set the custom logger
 set_logger(my_custom_logger)
@@ -306,8 +297,12 @@ query or mutation, when `execute`/`async_execute` finish (a resend included), an
 ```python
 from pygqlc import hooks
 
+
 def trace(event: hooks.OperationEvent):
-    print(event.kind, event.name, f"{event.duration * 1000:.0f} ms", event.error or "ok")
+    print(
+        event.kind, event.name, f"{event.duration * 1000:.0f} ms", event.error or "ok"
+    )
+
 
 hooks.add_operation_hook(trace)
 ```
@@ -380,25 +375,26 @@ Python 3.10+ supports async/await syntax for asynchronous programming. The Graph
 import asyncio
 from pygqlc import GraphQLClient
 
+
 async def main():
     client = GraphQLClient()
-    client.addEnvironment('dev', "https://api.example.com/graphql")
+    client.addEnvironment("dev", "https://api.example.com/graphql")
 
     # Async query
-    data, errors = await client.async_query('''
+    data, errors = await client.async_query("""
         query {
             users {
                 id
                 name
             }
         }
-    ''')
+    """)
 
     if not errors:
         print("Users:", data)
 
     # Async mutation
-    data, errors = await client.async_mutate('''
+    data, errors = await client.async_mutate("""
         mutation {
             createUser(input: {name: "John Doe"}) {
                 user {
@@ -407,10 +403,11 @@ async def main():
                 }
             }
         }
-    ''')
+    """)
 
     if not errors:
         print("Created user:", data)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
