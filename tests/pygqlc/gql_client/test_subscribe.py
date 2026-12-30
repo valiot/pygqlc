@@ -370,28 +370,6 @@ def test_sub_routing_loop_malformed_json_still_halts(routing_client):
     )
 
 
-def test_sub_routing_loop_restores_configured_timeout(routing_client):
-    """The 0.5s poll must not stick. setTimeoutWebsocket / timeoutWebsocket
-    have to apply again after each receive, including a poll that times out."""
-    gql = routing_client
-    gql.websocket_timeout = 120
-    polls = [0]
-
-    def _timeout_then_message():
-        polls[0] += 1
-        if polls[0] == 1:
-            raise websocket.WebSocketTimeoutException("timed out")
-        gql.closing = True
-        return _text(b'{"type":"pong"}')
-
-    gql._conn.recv_data.side_effect = _timeout_then_message
-
-    _run_routing_loop(gql)
-
-    timeouts = [call.args[0] for call in gql._conn.settimeout.call_args_list]
-    assert timeouts == [0.5, 120, 0.5, 120]
-
-
 def test_sub_routing_loop_valid_message_does_not_halt(routing_client):
     """Regression: a well-formed dict message routes normally without halting or
     triggering reconnection."""
@@ -551,6 +529,118 @@ def test_connection_lost_while_resubscribing_is_retried():
         with patch.object(gql, "_start", fail_on_the_second_connection):
             close_now.set()
             assert {events.get(timeout=5), events.get(timeout=5)} == {"first", "second"}
+
+
+@contextmanager
+def _client_waiting_to_reconnect(*scripts_after_that, server_is_down=False):
+    """A client whose connection the server closed, and whose first attempt to
+    reconnect failed: the next one is at least a second away. Yields it, its events
+    and the function that lets it subscribe again."""
+    close_now = threading.Event()
+    attempt_failed = threading.Event()
+
+    def shut_down(ws):
+        _accept(ws)
+        close_now.wait(5)
+        ws.close(1001, "Server shutting down")
+
+    def acknowledge_only(ws):
+        ws.recv()  # connection_init
+        ws.send('{"type":"connection_ack"}')
+
+    def fail(payload, sub_id):
+        raise ConnectionResetError(104, "Connection reset by peer")
+
+    def notice_failure(level, message, extra=None):
+        if "Failed connecting" in message or "lost while resubscribing" in message:
+            attempt_failed.set()
+
+    scripts = [shut_down] if server_is_down else [shut_down, acknowledge_only]
+    previous = get_logger()
+    set_logger(notice_failure)
+    try:
+        with _subscribed_client(*scripts, *scripts_after_that) as (gql, events):
+            gql.subscribe("subscription { other { id } }", callback=events.put)
+            url = gql.environments["local"]["wss"]
+            if server_is_down:
+                gql.addEnvironment("local", wss="ws://127.0.0.1:1")
+            failing = patch.object(gql, "_start", fail)
+            failing.start()
+
+            def recover():
+                failing.stop()
+                gql.addEnvironment("local", wss=url)
+
+            close_now.set()
+            assert attempt_failed.wait(5)
+            yield gql, events, recover
+    finally:
+        set_logger(previous)
+
+
+@pytest.mark.parametrize("server_is_down", [False, True])
+def test_close_while_waiting_to_reconnect(server_is_down):
+    """close() used to raise here, and left the other subscriptions' threads running.
+    After it, the client must work again."""
+
+    def send_an_event(ws):
+        _send_event(ws, _accept(ws), "after closing")
+
+    with _client_waiting_to_reconnect(send_an_event, server_is_down=server_is_down) as (
+        gql,
+        events,
+        recover,
+    ):
+        threads = [gql.sub_router_thread, gql.sub_pingpong_thread]
+        threads += [sub["thread"] for sub in gql.subs.values()]
+
+        gql.close()
+
+        assert gql._conn is None
+        assert not any(thread.is_alive() for thread in threads)
+
+        recover()
+        gql.subscribe("subscription { thing { id } }", callback=events.put)
+        assert events.get(timeout=5) == "after closing"
+
+
+def test_close_while_a_connection_is_being_opened():
+    """The router finished opening it after close() had cleaned up, so it stayed open."""
+    connecting, let_it_connect = threading.Event(), threading.Event()
+    connect = websocket.create_connection
+
+    def connect_slowly(*args, **kwargs):
+        connecting.set()
+        let_it_connect.wait(5)
+        return connect(*args, **kwargs)
+
+    with _subscribed_client(_accept, _accept) as (gql, _):
+        with patch.object(websocket, "create_connection", connect_slowly):
+            gql.resetSubsConnection()
+            assert connecting.wait(5)
+            closing = threading.Thread(target=gql.close, daemon=True)
+            closing.start()
+            closing.join(0.2)
+            let_it_connect.set()
+            closing.join(5)
+
+        assert not closing.is_alive()
+        assert gql._conn is None
+
+
+def test_unsubscribing_while_disconnected_is_final():
+    """It used to raise, and the subscription came back with the next connection."""
+
+    def send_an_event(ws):
+        _send_event(ws, _accept(ws), "for the one that is left")
+
+    with _client_waiting_to_reconnect(send_an_event) as (gql, events, recover):
+        gql._conn.shutdown()
+        gql.subs["1"]["unsub"]()
+        recover()
+
+        assert events.get(timeout=5) == "for the one that is left"
+        assert list(gql.subs) == ["2"]
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")

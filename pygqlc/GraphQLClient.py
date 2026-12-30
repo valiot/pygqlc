@@ -528,6 +528,11 @@ class GraphQLClient(metaclass=Singleton):
         _cb = callback if callback is not None else self._on_message
         _ecb = on_error_callback
         _id = self._registerSub(_id)
+
+        # ! Create unsubscribe function for this specific thread:
+        def unsubscribe():
+            return self._unsubscribe(_id)
+
         self.subs[_id].update(
             {
                 "thread": threading.Thread(
@@ -540,17 +545,12 @@ class GraphQLClient(metaclass=Singleton):
                 "variables": variables,
                 "callback": callback,
                 "on_error_callback": on_error_callback,
+                "unsub": unsubscribe,
             }
         )
         self.subs[_id]["thread"].start()
         payload = {"query": query, "variables": variables}
         self._start(payload, _id)
-        # ! Create unsubscribe function for this specific thread:
-
-        def unsubscribe():
-            return self._unsubscribe(_id)
-
-        self.subs[_id].update({"unsub": unsubscribe})
         return unsubscribe
 
     def _unsubscribe(self, _id):
@@ -562,7 +562,7 @@ class GraphQLClient(metaclass=Singleton):
         sub["kill"] = True
         try:
             self._stop(_id)
-        except BrokenPipeError as e:
+        except (OSError, websocket.WebSocketException):
             log(LogLevel.WARNING, "WSS Pipe broken, nothing to stop")
         sub["thread"].join()
         sub["running"] = False
@@ -616,17 +616,8 @@ class GraphQLClient(metaclass=Singleton):
 
             try:
                 # Short, so this loop still notices a halt or an unsubscribe
-                # while no message arrives. Put the configured timeout back
-                # afterwards: setTimeoutWebsocket must still apply between polls.
-                # Pings share the socket and are usually sent during recv, so
-                # they still see 0.5s unless the send buffer is full.
-                conn = self._conn
-                conn.settimeout(0.5)
-                try:
-                    payload = self._recv()
-                finally:
-                    if conn is self._conn and conn is not None:
-                        conn.settimeout(self.websocket_timeout)
+                # while no message arrives.
+                payload = self._recv(timeout=0.5)
                 if not payload:
                     # Halting here would drop every subscription over a message
                     # that carries nothing.
@@ -685,6 +676,7 @@ class GraphQLClient(metaclass=Singleton):
                 "flatten": sub.get("flatten"),
             }
             for sub_id, sub in self.subs.items()
+            if not sub["kill"]  # cancelled while disconnected, or ended by the server
         }
 
         # First, signal all threads to stop
@@ -860,15 +852,19 @@ class GraphQLClient(metaclass=Singleton):
             self.closing = False
             self._close()
             return
+        self._close_conn()  # wakes the router if it's waiting for a message
+        self.sub_router_thread.join()
+        self.sub_pingpong_thread.join()
+        # Only now: the router may have been opening another connection, or restoring
+        # the subscriptions on it.
         for sub in self.subs.values():
             sub["unsub"]()
         self._close_conn()
-        self.sub_router_thread.join()
-        self.sub_pingpong_thread.join()
         self.sub_router_thread = None
         self.sub_pingpong_thread = None
         self.sub_counter = 0
         self.subs = {}
+        self.wss_conn_halted = False
         self.closing = False
         self._close()
 
@@ -883,7 +879,6 @@ class GraphQLClient(metaclass=Singleton):
         payload = {"type": "connection_init", "payload": headers}
         self._conn.send(orjson.dumps(payload).decode("utf-8"))
         self._waiting_connection_ack()
-        self._conn.settimeout(self.websocket_timeout)
 
         if not self.sub_router_thread:
             self.sub_router_thread = threading.Thread(target=self._sub_routing_loop)
@@ -895,20 +890,26 @@ class GraphQLClient(metaclass=Singleton):
             self.sub_pingpong_thread.start()
 
     def _waiting_connection_ack(self):
-        self._conn.settimeout(self.ack_timeout)
-        # set timeout to raise Exception websocket.WebSocketTimeoutException
-        message = orjson.loads(self._recv())
+        # raises websocket.WebSocketTimeoutException if the server doesn't answer
+        message = orjson.loads(self._recv(timeout=self.ack_timeout))
         if message["type"] == CONNECTION_ACK_TYPE:
             pass  # Connection Ack with the server
 
-    def _recv(self):
-        """Next message from the server, as bytes.
+    def _recv(self, timeout):
+        """Next message from the server, as bytes, waiting up to `timeout` seconds.
 
         websocket-client's recv() returns "" both for an empty message and for a
         CLOSE frame. Raising on the latter tells them apart, and carries the
         server's reason for closing into the log.
         """
-        opcode, payload = self._conn.recv_data()
+        conn = self._conn
+        conn.settimeout(timeout)
+        try:
+            opcode, payload = conn.recv_data()
+        finally:
+            # A socket has a single timeout, so whatever other threads send during
+            # the wait gets `timeout` as well.
+            conn.settimeout(self.websocket_timeout)
         if opcode == websocket.ABNF.OPCODE_CLOSE:
             raise websocket.WebSocketConnectionClosedException(_close_reason(payload))
         return payload
@@ -962,8 +963,11 @@ class GraphQLClient(metaclass=Singleton):
         self._conn.send(orjson.dumps(frame).decode("utf-8"))
 
     def _stop(self, _id):
+        conn = self._conn
+        if conn is None:  # reconnecting: the server has nothing to stop
+            return
         payload = {"id": _id, "type": "complete"}
-        self._conn.send(orjson.dumps(payload).decode("utf-8"))
+        conn.send(orjson.dumps(payload).decode("utf-8"))
 
     def resetSubsConnection(self):
         """This function resets all subscriptions connections.
