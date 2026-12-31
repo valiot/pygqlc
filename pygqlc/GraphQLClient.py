@@ -14,7 +14,6 @@ import traceback
 import weakref
 import time
 import threading
-from functools import lru_cache
 import websocket
 import httpx
 import pydash as py_
@@ -169,21 +168,6 @@ def exception_errors(error: Exception) -> list[dict]:
     return [{"message": str(error) or repr(error)}]
 
 
-@lru_cache(maxsize=128)
-def _data_flatten_cacheable(data_str, single_child):
-    """Internal cacheable version of data_flatten using string representation of data.
-
-    Args:
-        data_str (str): String representation of data object
-        single_child (bool): Whether to flatten if data has only one child
-
-    Returns:
-        The flattened data structure
-    """
-    data = orjson.loads(data_str)
-    return _data_flatten_impl(data, single_child)
-
-
 def _data_flatten_impl(data, single_child=False):
     """Implementation of data_flatten that works on data structures directly.
 
@@ -230,13 +214,12 @@ def data_flatten(data, single_child=False):
         return data
 
     try:
-        # For cacheable data structures, use the cached version with orjson
-        # orjson doesn't have sort_keys parameter, but has OPT_SORT_KEYS option
-        data_str = orjson.dumps(data, option=orjson.OPT_SORT_KEYS).decode("utf-8")
-        return _data_flatten_cacheable(data_str, single_child)
+        # A copy per call: the caller may change its result, which must not reach
+        # another caller or a hook that kept the response.
+        data = orjson.loads(orjson.dumps(data, option=orjson.OPT_SORT_KEYS))
     except (TypeError, ValueError):
-        # Fall back to direct implementation for non-serializable data
-        return _data_flatten_impl(data, single_child)
+        pass  # non-serializable data is flattened as it is
+    return _data_flatten_impl(data, single_child)
 
 
 def safe_pop(data, index=0, default=None):

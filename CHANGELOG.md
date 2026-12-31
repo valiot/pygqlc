@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## [3.10.4] - 2026-12-31
+
+- [Fixed] Each flattened result belongs to its caller again. `data_flatten` kept its last 128 results and returned the same object for every equal response, so changing one result (`orders.pop()`, `order["status"] = ...`) also changed what later queries, other threads and other subscriptions got for that response. The cache is removed. The values and the order of the keys stay the same.
+
 ## [3.10.3] - 2026-12-30
 
 - [Fixed] When the server closes a subscription connection, `pygqlc` no longer reports it as an ERROR with a `JSONDecodeError`. It still reconnects and subscribes again, and now logs a WARNING with the server's close code and reason, such as `close frame 1001: Server shutting down`. If the server closes before accepting the connection, the error's traceback names that close too. (FEMSA-79, LAMGTO-59)
