@@ -13,6 +13,7 @@
 - [Fixed] An error callback that raises no longer silences its subscription.
 - [Fixed] A callback can cancel its own subscription. It used to silence every other one for good.
 - [Fixed] A subscription whose variables can't be sent as JSON is no longer kept. It used to crash the next reconnect, which silenced the rest.
+- [Fixed] Subscribing with an id that's still in use replaces that subscription. Both used to share the events, and the server got two requests for one id.
 - [Fixed] Reconnecting closes the old socket. When the server had closed the connection, it used to stay open until Python's garbage collector ran.
 - [Dependencies] Added `websockets` to the development tools: the tests for these cases run against a real local server.
 

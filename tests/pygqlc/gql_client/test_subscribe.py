@@ -3,6 +3,7 @@ from . import mutations as muts
 import errno
 import itertools
 import json
+import os
 import queue
 import types
 import time
@@ -204,6 +205,8 @@ def routing_client():
     gql.poll_interval = 0
     yield gql
     gql.closing = True
+    for sub in gql.subs.values():
+        sub["kill"] = True  # its thread would keep a failed test run from finishing
     Singleton._instances.pop(GraphQLClient, None)
 
 
@@ -534,10 +537,10 @@ def test_connection_lost_while_resubscribing_is_retried():
         send_subscribe = gql._start
         failures = iter([websocket.WebSocketTimeoutException("timed out")])
 
-        def fail_once(sub_id):
+        def fail_once(sub, conn):
             for failure in failures:
                 raise failure
-            send_subscribe(sub_id)
+            send_subscribe(sub, conn)
 
         with patch.object(gql, "_start", fail_once):
             close_now.set()
@@ -561,11 +564,11 @@ def _client_waiting_to_reconnect(*scripts_after_that, server_is_down=False):
         ws.recv()  # connection_init
         ws.send('{"type":"connection_ack"}')
 
-    def fail(sub_id):
+    def fail(sub, conn):
         raise ConnectionResetError(104, "Connection reset by peer")
 
     def notice_failure(level, message, extra=None):
-        if "Failed connecting" in message or "lost while resubscribing" in message:
+        if "Failed connecting" in message or "lost while subscribing" in message:
             attempt_failed.set()
 
     scripts = [shut_down] if server_is_down else [shut_down, acknowledge_only]
@@ -675,9 +678,9 @@ def test_unsubscribing_during_a_reconnect_is_final():
         gql.subscribe("subscription { other { id } }", callback=events.put)
         send_subscribe = gql._start
 
-        def cancel_the_second_one_first(sub_id):
+        def cancel_the_second_one_first(sub, conn):
             gql.subs["2"]["unsub"]()
-            send_subscribe(sub_id)
+            send_subscribe(sub, conn)
 
         with patch.object(gql, "_start", cancel_the_second_one_first):
             gql.resetSubsConnection()
@@ -698,9 +701,9 @@ def test_unsubscribing_while_it_is_requested_again_reaches_the_server():
     with _subscribed_client(_accept, read_on) as (gql, _):
         send_subscribe = gql._start
 
-        def cancel_it_first(sub_id):
-            gql.subs[sub_id]["unsub"]()
-            send_subscribe(sub_id)
+        def cancel_it_first(sub, conn):
+            sub["unsub"]()
+            send_subscribe(sub, conn)
 
         with patch.object(gql, "_start", cancel_it_first):
             gql.resetSubsConnection()
@@ -788,6 +791,31 @@ def test_losing_the_connection_during_a_subscribe_is_retried():
         with patch.object(gql._conn, "send", side_effect=BrokenPipeError(32, "pipe")):
             gql.subscribe("subscription { other { id } }", callback=events.put)
 
+        assert {events.get(timeout=5), events.get(timeout=5)} == {"first", "second"}
+
+
+def test_late_failure_on_a_replaced_connection_is_ignored():
+    """The client reconnected while the request was still going out on the old
+    connection. Its failure used to make a healthy client reconnect once more."""
+
+    def send_an_event_to_each(ws):
+        _send_event(ws, _accept(ws), "first")
+        _send_event(ws, _next_subscription(ws), "second")
+
+    with _subscribed_client(_accept, send_an_event_to_each) as (gql, events):
+
+        def fail_once_replaced(sub, conn):
+            gql.resetSubsConnection()
+            deadline = time.time() + 5
+            while gql._conn in (conn, None) or gql.wss_conn_halted:
+                assert time.time() < deadline, "the client did not reconnect"
+                time.sleep(0.01)
+            raise BrokenPipeError(32, "Broken pipe")
+
+        with patch.object(gql, "_start", fail_once_replaced):
+            gql.subscribe("subscription { other { id } }", callback=events.put)
+
+        assert gql.wss_conn_halted is False
         assert {events.get(timeout=5), events.get(timeout=5)} == {"first", "second"}
 
 
@@ -901,6 +929,74 @@ def test_variables_that_cannot_be_sent_leave_nothing_registered():
         assert list(gql.subs) == ["1"]
 
 
+def test_subscribing_with_an_id_in_use_replaces_that_subscription():
+    """Its thread used to go on, and the server got two requests for the same id."""
+    after_the_first = queue.Queue()
+
+    def send_to_the_new_one(ws):
+        _accept(ws)
+        after_the_first.put(json.loads(ws.recv()))
+        _send_event(ws, _next_subscription(ws), "to the new one")
+
+    with _subscribed_client(send_to_the_new_one) as (gql, events):
+        old = gql.subs["1"]
+        gql.subscribe("subscription { other { id } }", callback=events.put, _id="1")
+        old["thread"].join(2)
+        still_running = old["thread"].is_alive()
+        old["kill"] = True  # its thread would keep a failed test run from finishing
+
+        assert not still_running
+        assert events.get(timeout=5) == "to the new one"
+        assert after_the_first.get(timeout=5) == {"id": "1", "type": "complete"}
+
+
+def test_sub_routing_loop_keeps_the_subscription_that_took_a_cancelled_ones_id(
+    routing_client,
+):
+    """Workers cancel a subscription and subscribe again with the same id. The router
+    may be cleaning up after the old one right then."""
+    gql = routing_client
+    new = {"kill": False, "running": True, "starting": False}
+    old_thread = MagicMock()
+    old_thread.join.side_effect = lambda _: gql.subs.update({"listener": new})
+    old = {"kill": True, "running": True, "starting": False, "thread": old_thread}
+    gql.subs = {"listener": old}
+
+    def _recv_then_close():
+        gql.closing = True
+        return _text(b'{"type":"pong"}')
+
+    gql._conn.recv_data.side_effect = _recv_then_close
+    _run_routing_loop(gql)
+
+    assert gql.subs == {"listener": new}
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+def test_child_of_a_fork_during_a_subscribe_can_subscribe(routing_client):
+    """Planner workers fork while the client is live. The child would wait forever for
+    a thread that only its parent has."""
+    gql = routing_client
+    subscribing, forked = threading.Event(), threading.Event()
+
+    def hold_the_lock():
+        with gql._sub_lock:
+            subscribing.set()
+            forked.wait(5)
+
+    thread = threading.Thread(target=hold_the_lock, daemon=True)
+    thread.start()
+    assert subscribing.wait(5)
+
+    child = os.fork()
+    if child == 0:
+        os._exit(0 if gql._sub_lock.acquire(timeout=2) else 1)
+    forked.set()
+
+    assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+
+
 def test_closing_a_connection_leaves_its_replacement_alone(routing_client):
     """The router can finish reconnecting while close() is still closing the old one."""
     gql = routing_client
@@ -937,18 +1033,50 @@ def test_reset_reconnects_and_restores_the_subscriptions(router_stopped):
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 def test_subscribing_starts_another_router_if_it_stopped():
-    """It used to log "Failed connecting" and return None, with a healthy server."""
+    """It used to log "Failed connecting" and return None, with a healthy server. The
+    subscriptions it already had must come back too."""
 
-    def send_an_event(ws):
-        _send_event(ws, _accept(ws), "from the new router")
+    def send_an_event_to_each(ws):
+        _send_event(ws, _accept(ws), "the one it had")
+        _send_event(ws, _next_subscription(ws), "the new one")
 
-    with _subscribed_client(_accept, send_an_event) as (gql, events):
+    with _subscribed_client(_accept, send_an_event_to_each) as (gql, events):
         with patch.object(gql, "_recv", side_effect=SystemExit):
             gql.sub_router_thread.join(5)
         gql._close_conn()
 
-        gql.subscribe("subscription { thing { id } }", callback=events.put)
-        assert events.get(timeout=5) == "from the new router"
+        gql.subscribe("subscription { other { id } }", callback=events.put)
+        received = {events.get(timeout=5), events.get(timeout=5)}
+        assert received == {"the one it had", "the new one"}
+
+
+def test_closing_during_a_subscribe_closes_it_too():
+    """close() found nothing to close yet, and the client was running after it."""
+    with _subscribed_client(_accept, _accept) as (gql, events):
+        gql.close()
+        with _slow_connections() as (connecting, let_it_connect):
+            query = "subscription { thing { id } }"
+            subscribing = threading.Thread(target=gql.subscribe, args=(query,))
+            subscribing.start()
+            assert connecting.wait(5)
+            closing = threading.Thread(target=gql.close, daemon=True)
+            closing.start()
+            closing.join(0.2)
+            let_it_connect.set()
+            subscribing.join(5)
+            closing.join(5)
+
+        assert not closing.is_alive()
+        assert gql._conn is None and gql.sub_router_thread is None and gql.subs == {}
+
+
+def test_subscribing_while_closing_is_refused(routing_client):
+    """Its thread would have nobody to serve it, and would keep the process alive."""
+    gql = routing_client
+    gql.closing = True
+
+    assert gql.subscribe("subscription { thing { id } }") is None
+    assert gql.subs == {}
 
 
 def test_reset_during_a_reconnect_does_not_fail(routing_client):
