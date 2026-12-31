@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 import queue
+import socket
 import types
 import time
 
@@ -636,6 +637,54 @@ def test_close_while_waiting_to_reconnect(server_is_down):
         assert events.get(timeout=5) == "after closing"
 
 
+def test_server_that_never_answers_is_given_up():
+    """Connecting had no limit, so a hung server kept the client from ever reaching a
+    healthy one behind the same address."""
+    close_now = threading.Event()
+
+    def shut_down(ws):
+        _accept(ws)
+        close_now.wait(5)
+        ws.close(1001, "Server shutting down")
+
+    def send_an_event(ws):
+        _send_event(ws, _accept(ws), "from the healthy one")
+
+    with (
+        _subscribed_client(shut_down, send_an_event) as (gql, events),
+        socket.create_server(("127.0.0.1", 0)) as hung_server,
+    ):
+        healthy = gql.environments["local"]["wss"]
+        hung = f"ws://127.0.0.1:{hung_server.getsockname()[1]}"
+        gql.addEnvironment("local", wss=hung, timeoutWebsocket=0.3)
+        close_now.set()
+        hung_server.settimeout(5)
+        connection, _ = hung_server.accept()  # and nothing answers on it
+        with connection:
+            gql.addEnvironment("local", wss=healthy)
+            assert events.get(timeout=5) == "from the healthy one"
+
+
+def test_close_does_not_wait_long_for_a_server_that_stopped_answering():
+    """Kubernetes kills a worker that takes half a minute to stop."""
+    stopped_answering, closed = threading.Event(), threading.Event()
+
+    def stop_answering(ws):
+        _accept(ws)
+        with ws.protocol_mutex:  # its own thread can't answer the close frame now
+            stopped_answering.set()
+            closed.wait(8)
+
+    with _subscribed_client(stop_answering) as (gql, _):
+        assert stopped_answering.wait(5)
+        start = time.monotonic()
+        gql.close()
+        took = time.monotonic() - start
+        closed.set()
+
+        assert took < 6
+
+
 def test_close_while_a_connection_is_being_opened():
     """The router finished opening it after close() had cleaned up, so it stayed open."""
     with _subscribed_client(_accept, _accept) as (gql, _):
@@ -930,24 +979,62 @@ def test_variables_that_cannot_be_sent_leave_nothing_registered():
 
 
 def test_subscribing_with_an_id_in_use_replaces_that_subscription():
-    """Its thread used to go on, and the server got two requests for the same id."""
-    after_the_first = queue.Queue()
+    """Its thread used to go on, and the server got two requests for the same id. The
+    old one's cancel function must not touch the one that took its place."""
+    messages = queue.Queue()
 
     def send_to_the_new_one(ws):
         _accept(ws)
-        after_the_first.put(json.loads(ws.recv()))
-        _send_event(ws, _next_subscription(ws), "to the new one")
+        messages.put(json.loads(ws.recv()))
+        sub_id = _next_subscription(ws)
+        messages.put(_message_soon(ws))
+        _send_event(ws, sub_id, "to the new one")
 
     with _subscribed_client(send_to_the_new_one) as (gql, events):
         old = gql.subs["1"]
         gql.subscribe("subscription { other { id } }", callback=events.put, _id="1")
+        old["unsub"]()
         old["thread"].join(2)
         still_running = old["thread"].is_alive()
         old["kill"] = True  # its thread would keep a failed test run from finishing
 
         assert not still_running
+        assert messages.get(timeout=5) == {"id": "1", "type": "complete"}
+        assert messages.get(timeout=5) is None
         assert events.get(timeout=5) == "to the new one"
-        assert after_the_first.get(timeout=5) == {"id": "1", "type": "complete"}
+
+
+def test_replaced_subscription_whose_thread_starts_late_takes_no_events():
+    """It used to look its subscription up by id, and found the new one."""
+    replaced = threading.Event()
+    taken = queue.Queue()
+    subscription_loop = GraphQLClient._subscription_loop
+
+    def start_the_first_one_late(self, _cb, *args):
+        if _cb == taken.put:
+            replaced.wait(5)
+        subscription_loop(self, _cb, *args)
+
+    def send_many_to_the_new_one(ws):
+        _accept(ws)
+        sub_id = _next_subscription(ws)
+        for n in range(20):
+            _send_event(ws, sub_id, n)
+
+    with patch.object(GraphQLClient, "_subscription_loop", start_the_first_one_late):
+        with _subscribed_client(send_many_to_the_new_one, callback=taken.put) as (
+            gql,
+            events,
+        ):
+            old = gql.subs["1"]
+            query = "subscription { other { id } }"
+            gql.subscribe(query, callback=events.put, _id="1")
+            replaced.set()
+            received = [events.get(timeout=5) for _ in range(20)]
+            old["kill"] = True  # its thread would keep a failed test run from finishing
+
+            assert received == list(range(20))
+            assert taken.empty()
 
 
 def test_sub_routing_loop_keeps_the_subscription_that_took_a_cancelled_ones_id(

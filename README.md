@@ -251,7 +251,7 @@ Use `gql.setPostTimeout(seconds)`, or directly in the environment `gql.addEnviro
 
 ### Websocket timeout:
 
-You can set a websocket timeout to keep subscriptions alive.
+How long to wait for the server when connecting for subscriptions. If it doesn't answer in time while the client is reconnecting, the client tries again.
 
 Use `gql.setTimeoutWebsocket(seconds)`, or directly in the environment `gql.addEnvironment(timeoutWebsocket=seconds)`. Default timeoutWebsocket is 60 seconds
 

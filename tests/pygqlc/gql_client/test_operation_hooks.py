@@ -189,7 +189,7 @@ def test_a_subscription_message_is_reported(events):
     }
     delivered = []
     try:
-        gql._subscription_loop(delivered.append, "1", None)
+        gql._subscription_loop(delivered.append, "1", None, gql.subs["1"])
     finally:
         gql.closing = True
         Singleton._instances.pop(GraphQLClient, None)
