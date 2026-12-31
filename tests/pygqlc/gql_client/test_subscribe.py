@@ -413,6 +413,14 @@ def _next_subscription(ws):
     return message["id"]
 
 
+def _message_soon(ws):
+    """The client's next message, or None if it stays quiet for a moment."""
+    try:
+        return ws.recv(timeout=0.3)
+    except TimeoutError:
+        return None
+
+
 def _accept(ws):
     """The server's side up to the client's first subscription. Returns its id."""
     ws.recv()  # connection_init
@@ -526,10 +534,10 @@ def test_connection_lost_while_resubscribing_is_retried():
         send_subscribe = gql._start
         failures = iter([websocket.WebSocketTimeoutException("timed out")])
 
-        def fail_once(payload, sub_id):
+        def fail_once(sub_id):
             for failure in failures:
                 raise failure
-            send_subscribe(payload, sub_id)
+            send_subscribe(sub_id)
 
         with patch.object(gql, "_start", fail_once):
             close_now.set()
@@ -553,7 +561,7 @@ def _client_waiting_to_reconnect(*scripts_after_that, server_is_down=False):
         ws.recv()  # connection_init
         ws.send('{"type":"connection_ack"}')
 
-    def fail(payload, sub_id):
+    def fail(sub_id):
         raise ConnectionResetError(104, "Connection reset by peer")
 
     def notice_failure(level, message, extra=None):
@@ -581,6 +589,22 @@ def _client_waiting_to_reconnect(*scripts_after_that, server_is_down=False):
             yield gql, events, recover
     finally:
         set_logger(previous)
+
+
+@contextmanager
+def _slow_connections():
+    """Hold every new connection until told to go on. Yields the event that says one is
+    being opened, and the one that lets it through."""
+    connecting, let_it_connect = threading.Event(), threading.Event()
+    connect = websocket.create_connection
+
+    def connect_slowly(*args, **kwargs):
+        connecting.set()
+        let_it_connect.wait(5)
+        return connect(*args, **kwargs)
+
+    with patch.object(websocket, "create_connection", connect_slowly):
+        yield connecting, let_it_connect
 
 
 @pytest.mark.parametrize("server_is_down", [False, True])
@@ -611,16 +635,8 @@ def test_close_while_waiting_to_reconnect(server_is_down):
 
 def test_close_while_a_connection_is_being_opened():
     """The router finished opening it after close() had cleaned up, so it stayed open."""
-    connecting, let_it_connect = threading.Event(), threading.Event()
-    connect = websocket.create_connection
-
-    def connect_slowly(*args, **kwargs):
-        connecting.set()
-        let_it_connect.wait(5)
-        return connect(*args, **kwargs)
-
     with _subscribed_client(_accept, _accept) as (gql, _):
-        with patch.object(websocket, "create_connection", connect_slowly):
+        with _slow_connections() as (connecting, let_it_connect):
             gql.resetSubsConnection()
             assert connecting.wait(5)
             closing = threading.Thread(target=gql.close, daemon=True)
@@ -659,9 +675,9 @@ def test_unsubscribing_during_a_reconnect_is_final():
         gql.subscribe("subscription { other { id } }", callback=events.put)
         send_subscribe = gql._start
 
-        def cancel_the_second_one_first(payload, sub_id):
+        def cancel_the_second_one_first(sub_id):
             gql.subs["2"]["unsub"]()
-            send_subscribe(payload, sub_id)
+            send_subscribe(sub_id)
 
         with patch.object(gql, "_start", cancel_the_second_one_first):
             gql.resetSubsConnection()
@@ -682,9 +698,9 @@ def test_unsubscribing_while_it_is_requested_again_reaches_the_server():
     with _subscribed_client(_accept, read_on) as (gql, _):
         send_subscribe = gql._start
 
-        def cancel_it_first(payload, sub_id):
+        def cancel_it_first(sub_id):
             gql.subs[sub_id]["unsub"]()
-            send_subscribe(payload, sub_id)
+            send_subscribe(sub_id)
 
         with patch.object(gql, "_start", cancel_it_first):
             gql.resetSubsConnection()
@@ -720,32 +736,169 @@ def test_reconnecting_keeps_pending_events_and_one_callback_at_a_time():
     assert len(set(threads)) == 1
 
 
-@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
-def test_reconnecting_revives_a_subscription_whose_thread_failed():
-    """An error callback that raises ends its subscription's thread."""
-    failed = threading.Event()
+def test_subscribing_during_a_reconnect_waits_for_it():
+    """It used to open a connection of its own, and the two cut each other off."""
 
-    def send_an_error(ws):
-        sub_id = _accept(ws)
-        ws.send(json.dumps({"id": sub_id, "type": "error", "payload": []}))
+    def send_an_event_to_each(ws):
+        _send_event(ws, _accept(ws), "first")
+        _send_event(ws, _next_subscription(ws), "second")
+
+    with _subscribed_client(_accept, send_an_event_to_each) as (gql, events):
+        with _slow_connections() as (connecting, let_it_connect):
+            gql.resetSubsConnection()
+            assert connecting.wait(5)
+            gql.subscribe("subscription { other { id } }", callback=events.put)
+            let_it_connect.set()
+
+            assert {events.get(timeout=5), events.get(timeout=5)} == {"first", "second"}
+
+
+def test_subscribing_before_the_server_acknowledges_waits_for_it():
+    """The protocol lets a server drop a client that asks for something that early."""
+    handshake_started, subscribed = threading.Event(), threading.Event()
+    asked_early = queue.Queue()
+
+    def acknowledge_late(ws):
+        ws.recv()  # connection_init
+        handshake_started.set()
+        subscribed.wait(5)
+        asked_early.put(_message_soon(ws))
+        ws.send('{"type":"connection_ack"}')
+        _send_event(ws, _next_subscription(ws), "first")
+        _send_event(ws, _next_subscription(ws), "second")
+
+    with _subscribed_client(_accept, acknowledge_late) as (gql, events):
+        gql.resetSubsConnection()
+        assert handshake_started.wait(5)
+        gql.subscribe("subscription { other { id } }", callback=events.put)
+        subscribed.set()
+
+        assert asked_early.get(timeout=5) is None
+        assert {events.get(timeout=5), events.get(timeout=5)} == {"first", "second"}
+
+
+def test_losing_the_connection_during_a_subscribe_is_retried():
+    """subscribe() used to raise, although the subscription stayed registered."""
+
+    def send_an_event_to_each(ws):
+        _send_event(ws, _accept(ws), "first")
+        _send_event(ws, _next_subscription(ws), "second")
+
+    with _subscribed_client(_accept, send_an_event_to_each) as (gql, events):
+        with patch.object(gql._conn, "send", side_effect=BrokenPipeError(32, "pipe")):
+            gql.subscribe("subscription { other { id } }", callback=events.put)
+
+        assert {events.get(timeout=5), events.get(timeout=5)} == {"first", "second"}
+
+
+def test_request_sent_before_its_thread_started_is_restored():
+    let_it_start = threading.Event()
+    subscription_loop = GraphQLClient._subscription_loop
+
+    def start_late(self, *args):
+        let_it_start.wait(5)
+        subscription_loop(self, *args)
 
     def send_an_event(ws):
         _send_event(ws, _accept(ws), "after reconnecting")
+        let_it_start.set()
+
+    with patch.object(GraphQLClient, "_subscription_loop", start_late):
+        with _subscribed_client(_accept, send_an_event) as (gql, events):
+            gql.resetSubsConnection()
+            assert events.get(timeout=5) == "after reconnecting"
+
+
+def test_subscription_ended_by_the_server_is_not_requested_again():
+    """Its last message can still be waiting behind a slow callback when the client
+    reconnects. Requesting it again would leave the server sending to nobody."""
+    callback_started, let_it_finish = threading.Event(), threading.Event()
+    received, asked_again = queue.Queue(), queue.Queue()
+
+    def send_one_complete_and_close(ws):
+        sub_id = _accept(ws)
+        _send_event(ws, sub_id, "last one")
+        ws.send(json.dumps({"id": sub_id, "type": "complete"}))
+        callback_started.wait(5)
+        ws.close(1001, "Server shutting down")
+
+    def note_the_next_request(ws):
+        ws.recv()  # connection_init
+        ws.send('{"type":"connection_ack"}')
+        asked_again.put(_message_soon(ws))
+
+    def slow_callback(event):
+        callback_started.set()
+        let_it_finish.wait(5)
+        received.put(event)
+
+    with _subscribed_client(
+        send_one_complete_and_close, note_the_next_request, callback=slow_callback
+    ):
+        assert asked_again.get(timeout=5) is None
+        let_it_finish.set()
+        assert received.get(timeout=5) == "last one"
+
+
+def test_failing_error_callback_does_not_silence_the_subscription():
+    """It used to end the subscription's thread."""
+
+    def send_an_error_then_an_event(ws):
+        sub_id = _accept(ws)
+        payload = {"data": None, "errors": [{"message": "one bad event"}]}
+        ws.send(json.dumps({"id": sub_id, "type": "next", "payload": payload}))
+        _send_event(ws, sub_id, "after the error")
 
     def fail(message):
-        failed.set()
         raise ValueError("bug in the error callback")
 
-    with _subscribed_client(send_an_error, send_an_event, on_error_callback=fail) as (
-        gql,
+    with _subscribed_client(send_an_error_then_an_event, on_error_callback=fail) as (
+        _,
         events,
     ):
-        assert failed.wait(5)
-        gql.subs["1"]["thread"].join(5)
+        assert events.get(timeout=5) == "after the error"
 
-        gql.resetSubsConnection()
 
-        assert events.get(timeout=5) == "after reconnecting"
+def test_subscribing_again_after_a_failed_connection():
+    """The connection that failed stayed in place, so the next subscribe() used it."""
+
+    def reject(ws):
+        ws.recv()  # connection_init
+        ws.close(4403, "Forbidden")
+
+    def send_an_event(ws):
+        _send_event(ws, _accept(ws), "second time lucky")
+
+    with _subscribed_client(reject, send_an_event) as (gql, events):
+        assert gql.subs == {}
+        gql.subscribe("subscription { thing { id } }", callback=events.put)
+        assert events.get(timeout=5) == "second time lucky"
+
+
+def test_unsubscribing_from_its_own_callback_leaves_the_others_running():
+    """The router waits while a subscription is being cancelled. Here it used to wait
+    forever, so no subscription received anything again."""
+
+    def send_to_both(ws):
+        first, second = _accept(ws), _next_subscription(ws)
+        _send_event(ws, second, "the only one it wants")
+        ws.recv()  # its cancellation
+        _send_event(ws, first, "still receiving")
+
+    with _subscribed_client(send_to_both) as (gql, events):
+        gql.subscribe(
+            "subscription { other { id } }",
+            callback=lambda _: gql.subs["2"]["unsub"](),
+        )
+        assert events.get(timeout=5) == "still receiving"
+
+
+def test_variables_that_cannot_be_sent_leave_nothing_registered():
+    """The subscription stayed registered, and crashed the router on the next reconnect."""
+    with _subscribed_client(_accept) as (gql, _):
+        with pytest.raises(TypeError):
+            gql.subscribe("subscription { other { id } }", variables={"x": object()})
+        assert list(gql.subs) == ["1"]
 
 
 def test_closing_a_connection_leaves_its_replacement_alone(routing_client):
@@ -780,6 +933,22 @@ def test_reset_reconnects_and_restores_the_subscriptions(router_stopped):
 
         assert gql.resetSubsConnection() is True
         assert events.get(timeout=5) == "after the reset"
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_subscribing_starts_another_router_if_it_stopped():
+    """It used to log "Failed connecting" and return None, with a healthy server."""
+
+    def send_an_event(ws):
+        _send_event(ws, _accept(ws), "from the new router")
+
+    with _subscribed_client(_accept, send_an_event) as (gql, events):
+        with patch.object(gql, "_recv", side_effect=SystemExit):
+            gql.sub_router_thread.join(5)
+        gql._close_conn()
+
+        gql.subscribe("subscription { thing { id } }", callback=events.put)
+        assert events.get(timeout=5) == "from the new router"
 
 
 def test_reset_during_a_reconnect_does_not_fail(routing_client):

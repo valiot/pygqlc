@@ -325,6 +325,9 @@ class GraphQLClient(metaclass=Singleton):
         self._subscription_running = False
         self.subs = {}  # * subscriptions running
         self.sub_counter = 0
+        # One thread at a time opens the first connection, takes an id or replaces a
+        # stopped router. From then on, only the router replaces the connection.
+        self._sub_lock = threading.Lock()
         self.sub_router_thread = None
         self.sub_pingpong_thread = None
         self.wss_conn_halted = False
@@ -519,41 +522,62 @@ class GraphQLClient(metaclass=Singleton):
         Returns:
             (GraphqlResponse): Returns the GraphqlResponse of the subscription.
         """
-        # ! initialize websocket only once
-        if not self._conn:
-            if not self._new_conn():
-                log(LogLevel.ERROR, "Error creating WSS connection for subscription")
-                return None
+        with self._sub_lock:
+            # ! initialize websocket only once
+            if not self._conn and not self._reconnecting():
+                if not self._new_conn():
+                    log(
+                        LogLevel.ERROR, "Error creating WSS connection for subscription"
+                    )
+                    return None
+            if not _id:
+                self.sub_counter += 1
+                _id = str(self.sub_counter)
 
-        _id = self._registerSub(_id)
+        _cb = callback if callback is not None else self._on_message
+        thread = threading.Thread(
+            target=self._subscription_loop, args=(_cb, _id, on_error_callback)
+        )
 
         # ! Create unsubscribe function for this specific thread:
         def unsubscribe():
             return self._unsubscribe(_id)
 
-        self.subs[_id].update(
-            {
-                "thread": self._sub_thread(_id, callback, on_error_callback),
-                "flatten": flatten,
-                "queue": [],
-                "runs": 0,
-                "query": query,
-                "variables": variables,
-                "callback": callback,
-                "on_error_callback": on_error_callback,
-                "unsub": unsubscribe,
-            }
-        )
-        self.subs[_id]["thread"].start()
         payload = {"query": query, "variables": variables}
-        self._start(payload, _id)
+        request = {"id": _id, "type": "subscribe", "payload": payload}
+        # In one step, because the router may be going through the subscriptions, and
+        # with the request ready: variables that can't be sent must fail right here.
+        self.subs[_id] = {
+            "running": False,
+            "kill": False,
+            "starting": True,
+            "ended": False,  # the server sent its last message
+            "request": orjson.dumps(request).decode("utf-8"),
+            "requested_on": None,  # the connection its request went out on
+            "thread": thread,
+            "flatten": flatten,
+            "queue": [],
+            "runs": 0,
+            "query": query,
+            "variables": variables,
+            "callback": callback,
+            "on_error_callback": on_error_callback,
+            "unsub": unsubscribe,
+        }
+        thread.start()
+        if self._reconnecting():
+            return unsubscribe  # the router requests it on the new connection
+        try:
+            self._start(_id)
+        except (OSError, websocket.WebSocketException) as e:
+            # It's registered, so the router requests it once it has reconnected.
+            log(LogLevel.WARNING, f"WSS connection lost while subscribing: {e!r}")
+            self.wss_conn_halted = True
         return unsubscribe
 
-    def _sub_thread(self, _id, callback, on_error_callback):
-        _cb = callback if callback is not None else self._on_message
-        return threading.Thread(
-            target=self._subscription_loop, args=(_cb, _id, on_error_callback)
-        )
+    def _reconnecting(self):
+        router = self.sub_router_thread
+        return self.wss_conn_halted and router is not None and router.is_alive()
 
     def _unsubscribe(self, _id):
         sub = self.subs.get(_id)
@@ -563,10 +587,11 @@ class GraphQLClient(metaclass=Singleton):
         self.unsubscribing = True
         sub["kill"] = True
         try:
-            self._stop(_id)
+            self._stop(_id, sub)
         except (OSError, websocket.WebSocketException):
             log(LogLevel.WARNING, "WSS Pipe broken, nothing to stop")
-        sub["thread"].join()
+        if sub["thread"] is not threading.current_thread():  # not its own callback
+            sub["thread"].join()
         sub["running"] = False
         self.unsubscribing = False
 
@@ -656,6 +681,8 @@ class GraphQLClient(metaclass=Singleton):
                 # 1. server error (incorrect ID sent)
                 # 2. race condition (we closed connection, but a message was already on its way)
                 if active_sub:
+                    if message_type in (COMPLETE_TYPE, ERROR_TYPE):
+                        active_sub["ended"] = True  # its thread may take a while
                     active_sub["queue"].append(message)
             elif message_type == CONNECTION_ACK_TYPE:
                 pass  # Connection Ack with the server
@@ -674,21 +701,12 @@ class GraphQLClient(metaclass=Singleton):
         haven't processed yet stay as they are.
         """
         for sub_id, sub in list(self.subs.items()):
-            # Cancelled, ended by the server, or about to be requested by subscribe().
-            if sub["kill"] or sub["starting"]:
+            if sub["kill"] or sub["ended"]:
                 continue
-            if not sub["thread"].is_alive():
-                # Its error callback failed, for example.
-                sub["thread"] = self._sub_thread(
-                    sub_id, sub["callback"], sub["on_error_callback"]
-                )
-                sub["thread"].start()
             try:
-                self._start(
-                    {"query": sub["query"], "variables": sub["variables"]}, sub_id
-                )
+                self._start(sub_id)
                 if sub["kill"]:  # cancelled just now
-                    self._stop(sub_id)
+                    self._stop(sub_id, sub)
             except (OSError, websocket.WebSocketException) as e:
                 # The connection dropped again, so the next one starts over. Raising
                 # would end the router thread, and nothing else reconnects.
@@ -698,14 +716,16 @@ class GraphQLClient(metaclass=Singleton):
         log(LogLevel.INFO, "finished resubscriptions")
 
     def _subscription_loop(self, _cb, _id, _ecb):
-        self.subs[_id].update({"running": True, "starting": False})
-        while self.subs[_id]["running"]:
-            if self.subs[_id]["kill"]:
+        # Once cancelled, the router may remove it from self.subs at any moment.
+        sub = self.subs[_id]
+        sub.update({"running": True, "starting": False})
+        while sub["running"]:
+            if sub["kill"]:
                 log(LogLevel.INFO, f"stopping subscription id={_id} on Unsubscribe")
                 break
 
             # Get message without copying the queue
-            message = safe_pop(self.subs[_id]["queue"])
+            message = safe_pop(sub["queue"])
             if not message:
                 time.sleep(self.poll_interval)
                 continue
@@ -716,7 +736,7 @@ class GraphQLClient(metaclass=Singleton):
                 pass  # continue with payload handling
             elif message_type == ERROR_TYPE:
                 if _ecb:
-                    _ecb(message)
+                    self._run_error_callback(_ecb, message)
                 log(
                     LogLevel.WARNING,
                     f"stopping subscription id={_id} on {message_type}",
@@ -732,7 +752,7 @@ class GraphQLClient(metaclass=Singleton):
             # Payload handling
             if is_ws_payloadErrors_msg(message):
                 if _ecb:
-                    _ecb(message)
+                    self._run_error_callback(_ecb, message)
                     continue
                 log(LogLevel.ERROR, "Subscription message has payload Errors")
                 log(LogLevel.ERROR, f"{message}")
@@ -742,20 +762,20 @@ class GraphQLClient(metaclass=Singleton):
             else:
                 # Process message more efficiently
                 notify_subscription_message(
-                    self.subs[_id].get("query"),
-                    self.subs[_id].get("variables"),
+                    sub.get("query"),
+                    sub.get("variables"),
                     self.environment,
                     message.get("payload"),
                 )
-                gql_msg = self._clean_sub_message(_id, message)
+                gql_msg = self._clean_sub_message(sub, message)
                 try:
                     _cb(gql_msg)  # execute callback function
                     # Increment counter without locking
-                    self.subs[_id]["runs"] += 1
+                    sub["runs"] += 1
                 except Exception as _e:
                     log(LogLevel.ERROR, f"Error on subscription callback")
-                    sub_query = self.subs[_id].get("query")
-                    sub_variables = self.subs[_id].get("variables")
+                    sub_query = sub.get("query")
+                    sub_variables = sub.get("variables")
                     if sub_query:
                         log(LogLevel.ERROR, f"subscription document: \n\t{sub_query}")
                     if sub_variables:
@@ -766,12 +786,19 @@ class GraphQLClient(metaclass=Singleton):
                     log(LogLevel.ERROR, traceback.format_exc())
 
         # Subscription stopped, update state atomically
-        self.subs[_id].update({"running": False, "kill": True})
+        sub.update({"running": False, "kill": True})
         log(LogLevel.INFO, f"Subscription id={_id} stopped")
 
-    def _clean_sub_message(self, _id, message):
+    def _run_error_callback(self, _ecb, message):
+        try:
+            _ecb(message)
+        except Exception:
+            # Raising would end the subscription's thread, and silence it.
+            log(LogLevel.ERROR, "Error on subscription error callback")
+
+    def _clean_sub_message(self, sub, message):
         data = py_.get(message, "payload", {})
-        return data_flatten(data) if self.subs[_id]["flatten"] else data
+        return data_flatten(data) if sub["flatten"] else data
 
     def _close_conn(self):
         """Best-effort close of the current WSS connection and clear the handle.
@@ -825,6 +852,7 @@ class GraphQLClient(metaclass=Singleton):
             return True
         except Exception:
             log(LogLevel.ERROR, f"Failed connecting to {self.ws_url}")
+            self._close_conn()
             return False
 
     def close(self):
@@ -866,13 +894,15 @@ class GraphQLClient(metaclass=Singleton):
         self._conn.send(orjson.dumps(payload).decode("utf-8"))
         self._waiting_connection_ack()
 
-        if not self.sub_router_thread:
+        self._start_threads()
+
+    def _start_threads(self):
+        # A finished thread can't be started again, so it's replaced.
+        if not (self.sub_router_thread and self.sub_router_thread.is_alive()):
             self.sub_router_thread = threading.Thread(target=self._sub_routing_loop)
-        if not self.sub_router_thread.is_alive():
             self.sub_router_thread.start()
-        if not self.sub_pingpong_thread:
+        if not (self.sub_pingpong_thread and self.sub_pingpong_thread.is_alive()):
             self.sub_pingpong_thread = threading.Thread(target=self._ping_pong)
-        if not self.sub_pingpong_thread.is_alive():
             self.sub_pingpong_thread.start()
 
     def _waiting_connection_ack(self):
@@ -937,21 +967,19 @@ class GraphQLClient(metaclass=Singleton):
                             )
                         self.wss_conn_halted = True
 
-    def _registerSub(self, _id=None):
-        if not _id:
-            self.sub_counter += 1
-            _id = str(self.sub_counter)
-        self.subs[_id] = {"running": False, "kill": False, "starting": True}
-        return _id
+    def _start(self, _id):
+        """Request a subscription, once per connection."""
+        sub, conn = self.subs[_id], self._conn
+        if conn is None:
+            raise websocket.WebSocketConnectionClosedException("not connected")
+        if sub["requested_on"] is not conn:
+            sub["requested_on"] = conn
+            conn.send(sub["request"])
 
-    def _start(self, payload, _id):
-        frame = {"id": _id, "type": "subscribe", "payload": payload}
-        self._conn.send(orjson.dumps(frame).decode("utf-8"))
-
-    def _stop(self, _id):
+    def _stop(self, _id, sub):
         conn = self._conn
-        if conn is None:  # reconnecting: the server has nothing to stop
-            return
+        if conn is None or sub["requested_on"] is not conn:
+            return  # the server has nothing to stop
         payload = {"id": _id, "type": "complete"}
         conn.send(orjson.dumps(payload).decode("utf-8"))
 
@@ -964,17 +992,15 @@ class GraphQLClient(metaclass=Singleton):
         Returns:
             (boolean): False if there was no connection to reset.
         """
-        if not self.sub_router_thread:
-            log(LogLevel.INFO, "connection not stablished, nothing to reset")
-            return False
-        # The router owns the socket: it may be replacing it right now, so ask it to
-        # reconnect instead of closing the socket from here.
-        self.wss_conn_halted = True
-        if not self.sub_router_thread.is_alive():
-            # It stopped for some reason, and a finished thread can't be restarted.
-            self.sub_router_thread = threading.Thread(target=self._sub_routing_loop)
-            self.sub_router_thread.start()
-        return True
+        with self._sub_lock:
+            if not self.sub_router_thread:
+                log(LogLevel.INFO, "connection not stablished, nothing to reset")
+                return False
+            # The router may be replacing the connection right now, so ask it to
+            # reconnect instead of closing the connection from here.
+            self.wss_conn_halted = True
+            self._start_threads()  # in case it stopped for some reason
+            return True
 
     # * END SUBSCRIPTION functions ******************************
 

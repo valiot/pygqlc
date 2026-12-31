@@ -9,6 +9,10 @@
 - [Fixed] `close()` works while the client is disconnected or reconnecting, and the client can be used again after it. It used to raise an error and leave threads running, or a connection open.
 - [Fixed] Unsubscribing while disconnected or reconnecting no longer raises an error, and the subscription no longer comes back with the next connection.
 - [Fixed] A reconnect no longer loses the events waiting behind a slow callback, and no longer runs that callback twice at the same time.
+- [Fixed] Subscribing while the client is reconnecting, or as the connection drops, now waits for the new connection. It used to open a second one or raise an error, and often left subscriptions without events.
+- [Fixed] An error callback that raises no longer silences its subscription.
+- [Fixed] A callback can cancel its own subscription. It used to silence every other one for good.
+- [Fixed] A subscription whose variables can't be sent as JSON is no longer kept. It used to crash the next reconnect, which silenced the rest.
 - [Fixed] Reconnecting closes the old socket. When the server had closed the connection, it used to stay open until Python's garbage collector ran.
 - [Dependencies] Added `websockets` to the development tools: the tests for these cases run against a real local server.
 
