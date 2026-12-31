@@ -16,7 +16,7 @@ this repo.
 
 - **TDD.** Write the failing test first, get it red for the right reason, then green, then refactor only if the code asks for it.
 - **Tests:** `uv run pytest`. Async tests use `asyncio_mode = "strict"` — mark coroutine tests with `@pytest.mark.asyncio`. Keep tests fast and hermetic:
-  **no real sockets, no sleeps** — the subscription/websocket regression tests are the model to follow.
+  **no external services, no sleeps**. When the behavior depends on the transport, use a real local server instead of mocks, as `test_resend_policy.py` and `test_subscribe.py` do.
 - CI (`.github/workflows/ci.yml`) installs with `uv sync --frozen` (not `--all-extras`), so the lockfile must always be committed and current.
 - `python-check-outdated.yaml` fails the build on outdated deps within constraints — run `uv lock --upgrade` on every PR and commit `uv.lock`.
   Transitive deps capped by a parent's range (e.g. `astroid` via `pylint`, `docutils` via `sphinx`/`twine`) are acceptable to leave at their max.

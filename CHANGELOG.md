@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## [3.10.3] - 2026-12-30
+
+- [Fixed] When the server closes a subscription connection, `pygqlc` no longer reports it as an ERROR with a `JSONDecodeError`. It still reconnects and subscribes again, and now logs a WARNING with the server's close code and reason, such as `close frame 1001: Server shutting down`. If the server closes before accepting the connection, the error's traceback names that close too. (FEMSA-79, LAMGTO-59)
+- [Fixed] If the connection drops again while `pygqlc` is restoring its subscriptions, for example during a rolling deploy, it now tries again. It used to stop reconnecting for good: no subscription received anything until the process was restarted.
+- [Fixed] `resetSubsConnection()` recovers a client that has stopped receiving that way. It used to log `Failed connecting to ...` every time, even with a healthy server. It also no longer raises an error when called during a reconnect. A new `subscribe()` recovers such a client too.
+- [Fixed] Reconnecting gives up on a server that doesn't answer within `timeoutWebsocket` seconds (60 by default) and tries again. It used to wait for as long as that server hung, even with a healthy one behind the same address.
+- [Fixed] An empty message from the server is ignored. It used to restart the connection and every subscription on it. (LAMGTO-59)
+- [Fixed] `close()` works while the client is disconnected or reconnecting, and the client can be used again after it. It used to raise an error and leave threads running, or a connection open.
+- [Fixed] Unsubscribing while disconnected or reconnecting no longer raises an error, and the subscription no longer comes back with the next connection.
+- [Fixed] A reconnect no longer loses the events waiting behind a slow callback, and no longer runs that callback twice at the same time.
+- [Fixed] Subscribing while the client is reconnecting, or as the connection drops, now waits for the new connection. It used to open a second one or raise an error, and often left subscriptions without events.
+- [Fixed] An error callback that raises no longer silences its subscription.
+- [Fixed] A callback can cancel its own subscription. It used to silence every other one for good.
+- [Fixed] A subscription whose variables can't be sent as JSON is no longer kept. It used to crash the next reconnect, which silenced the rest.
+- [Fixed] Subscribing with an id that's still in use replaces that subscription. Both used to share the events, and the server got two requests for one id.
+- [Fixed] Reconnecting closes the old socket. When the server had closed the connection, it used to stay open until Python's garbage collector ran.
+- [Dependencies] Added `websockets` to the development tools: the tests for these cases run against a real local server.
+
 ## [3.10.2] - 2026-12-29
 
 - [Changed] CI: Copilot reviews pull requests in full again: they run on GitHub's runners.
