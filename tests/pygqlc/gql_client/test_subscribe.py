@@ -948,6 +948,7 @@ def test_subscribing_again_after_a_failed_connection():
 
     with _subscribed_client(reject, send_an_event) as (gql, events):
         assert gql.subs == {}
+        assert gql._conn is None
         gql.subscribe("subscription { thing { id } }", callback=events.put)
         assert events.get(timeout=5) == "second time lucky"
 
@@ -1119,18 +1120,23 @@ def test_reset_reconnects_and_restores_the_subscriptions(router_stopped):
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
-def test_subscribing_starts_another_router_if_it_stopped():
-    """It used to log "Failed connecting" and return None, with a healthy server. The
-    subscriptions it already had must come back too."""
+@pytest.mark.parametrize("connection_lost", [False, True])
+def test_subscribing_starts_another_router_if_it_stopped(connection_lost):
+    """Without a connection it used to log "Failed connecting" and return None, with a
+    healthy server. With one, nobody received what came through it. The subscriptions
+    it already had must come back too."""
 
     def send_an_event_to_each(ws):
-        _send_event(ws, _accept(ws), "the one it had")
-        _send_event(ws, _next_subscription(ws), "the new one")
+        first, second = _accept(ws), _next_subscription(ws)
+        _send_event(ws, first, "the one it had")
+        _send_event(ws, second, "the new one")
 
-    with _subscribed_client(_accept, send_an_event_to_each) as (gql, events):
+    scripts = [_accept] if connection_lost else []
+    with _subscribed_client(*scripts, send_an_event_to_each) as (gql, events):
         with patch.object(gql, "_recv", side_effect=SystemExit):
             gql.sub_router_thread.join(5)
-        gql._close_conn()
+        if connection_lost:
+            gql._close_conn()
 
         gql.subscribe("subscription { other { id } }", callback=events.put)
         received = {events.get(timeout=5), events.get(timeout=5)}
@@ -1155,6 +1161,22 @@ def test_closing_during_a_subscribe_closes_it_too():
 
         assert not closing.is_alive()
         assert gql._conn is None and gql.sub_router_thread is None and gql.subs == {}
+
+
+def test_closing_again_while_closing():
+    """A signal handler can do that, for example while close() waits for a thread."""
+    with _subscribed_client(_accept) as (gql, _):
+        router, pingpong = gql.sub_router_thread, gql.sub_pingpong_thread
+        join = router.join
+
+        def close_again_first():
+            router.join = join
+            gql.close()
+
+        router.join = close_again_first
+        gql.close()
+
+        assert not router.is_alive() and not pingpong.is_alive()
 
 
 def test_subscribing_while_closing_is_refused(routing_client):
@@ -1425,40 +1447,20 @@ def test_new_conn_closes_previous_connection_on_reconnect():
 
 
 def test_multiple_subscriptions_share_one_connection():
-    """graphql-transport-ws multiplexes every subscription over a SINGLE socket,
-    keyed by id. subscribe() opens the connection only when self._conn is unset
-    (the `if not self._conn` guard), so the 2nd/3rd/... subscriptions reuse it and
-    never call _new_conn. This guards the close-on-reconnect fix: _close_conn must
-    never tear down a live connection that still has active subscriptions on it."""
-    Singleton._instances.pop(GraphQLClient, None)
-    gql = GraphQLClient()
-    gql.addEnvironment("multisub-test", url="http://ex", wss="ws://ex", default=True)
-    gql.subs = {}
-    gql.poll_interval = 0
-    created = []
+    """graphql-transport-ws multiplexes every subscription over a SINGLE socket, keyed
+    by id. Another subscription must neither open a second one nor close the first,
+    which still has active subscriptions on it."""
 
-    def make_conn(*_args, **_kwargs):
-        conn = MagicMock(name=f"conn{len(created)}")
-        created.append(conn)
-        return conn
+    def send_an_event_to_each(ws):
+        sub_ids = [_accept(ws), _next_subscription(ws), _next_subscription(ws)]
+        for sub_id, thing in zip(sub_ids, ["first", "second", "third"]):
+            _send_event(ws, sub_id, thing)
 
-    with (
-        patch(
-            "pygqlc.GraphQLClient.websocket.create_connection", side_effect=make_conn
-        ) as create_connection,
-        # Keep it hermetic: don't spawn the router/ping/per-sub threads or send frames.
-        patch.object(gql, "_conn_init"),
-        patch.object(gql, "_subscription_loop"),
-        patch.object(gql, "_start"),
-    ):
-        gql.subscribe("subscription { a }", callback=lambda _m: None)
-        gql.subscribe("subscription { b }", callback=lambda _m: None)
-        gql.subscribe("subscription { c }", callback=lambda _m: None)
+    with _subscribed_client(send_an_event_to_each) as (gql, events):
+        connection = gql._conn
+        gql.subscribe("subscription { second { id } }", callback=events.put)
+        gql.subscribe("subscription { third { id } }", callback=events.put)
 
-    assert create_connection.call_count == 1, "all subscriptions share ONE socket"
-    assert len(gql.subs) == 3, "all three subscriptions must be active"
-    assert created[0].close.call_count == 0, (
-        "the live shared connection must not be closed while subscriptions are active"
-    )
-    gql.closing = True
-    Singleton._instances.pop(GraphQLClient, None)
+        received = {events.get(timeout=5) for _ in range(3)}
+        assert received == {"first", "second", "third"}
+        assert gql._conn is connection

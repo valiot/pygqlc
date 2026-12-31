@@ -524,19 +524,19 @@ class GraphQLClient(metaclass=Singleton):
             _id (int, optional): Subscription id. Defaults to None.
 
         Returns:
-            (GraphqlResponse): Returns the GraphqlResponse of the subscription.
+            (function): Cancels the subscription. None if it couldn't connect, or if
+             the client is closing.
         """
         with self._sub_lock:
             if self.closing:
                 log(LogLevel.WARNING, "The client is closing, not subscribing")
                 return None
             # ! initialize websocket only once
-            if not self._conn and not self._reconnecting():
-                if not self._new_conn():
-                    log(
-                        LogLevel.ERROR, "Error creating WSS connection for subscription"
-                    )
-                    return None
+            if self._conn or self._reconnecting():
+                self._start_threads()  # in case one stopped for some reason
+            elif not self._new_conn():
+                log(LogLevel.ERROR, "Error creating WSS connection for subscription")
+                return None
             if not _id:
                 self.sub_counter += 1
                 _id = str(self.sub_counter)
@@ -885,13 +885,15 @@ class GraphQLClient(metaclass=Singleton):
         self._close_conn()  # wakes the router if it's waiting for a message
         with self._sub_lock:
             pass  # let a subscribe() under way finish: it's closed too, later ones fail
-        if not self.sub_router_thread:
+        # Kept here, because a signal handler may call close() again in the meantime
+        router, pingpong = self.sub_router_thread, self.sub_pingpong_thread
+        if not router:
             log(LogLevel.INFO, "connection not stablished, nothing to close")
             self.closing = False
             self._close()
             return
-        self.sub_router_thread.join()
-        self.sub_pingpong_thread.join()
+        router.join()
+        pingpong.join()
         # Only now: the router may have been opening another connection, or restoring
         # the subscriptions on it.
         for sub in self.subs.values():
@@ -1018,7 +1020,7 @@ class GraphQLClient(metaclass=Singleton):
             # The router may be replacing the connection right now, so ask it to
             # reconnect instead of closing the connection from here.
             self.wss_conn_halted = True
-            self._start_threads()  # in case it stopped for some reason
+            self._start_threads()  # in case one stopped for some reason
             return True
 
     # * END SUBSCRIPTION functions ******************************
